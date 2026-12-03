@@ -84,6 +84,12 @@ Das Dashboard zeigt Detailergebnisse auf Seiten mit bis zu 100 Zeilen. Beim Blä
 
 ## Clientdiagnose
 
+### Hängende Updates untersuchen
+
+Öffne im **Dashboard** ein Update und dann die Computerliste einer Gruppe (für ausstehende Neustarts die Spalte **Restart pending** doppelklicken). Wähle die betroffenen PCs und klicke **Diagnose deployment ...**. Alternativ öffne einen PC, markiere ein Update und starte dieselbe Diagnose.
+
+Pro PC zeigt die Diagnose den WSUS-Status für das Update und die letzte Meldung, Windows-Update-Warnungen und -Fehler der letzten 48 Stunden, Sitzungen und den vom Windows Update Agent gemeldeten Neustartstatus. Ereignisse mit passender KB oder Update-ID werden getrennt ausgewiesen. Der lokale Neustartstatus wird keinem bestimmten KB zugeordnet. Es werden höchstens 25 ausgewählte PCs pro Durchlauf geprüft und bis zu 100 Ereignisse je PC angezeigt. Die Diagnose ändert keine Freigaben oder Sitzungen und startet keine Geräte neu.
+
 ### Erreichbarkeit auf Abruf
 
 Markiere die gewünschten PCs und klicke auf **Check online**. Das Ergebnis erscheint direkt in der Computerliste. Ein Klick auf den Statuspunkt öffnet die Details mit Prüfzeit, WSUS-IP, aufgelösten DNS-Adressen und Ping-Ergebnissen.

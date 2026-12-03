@@ -84,6 +84,12 @@ Dashboard detail views display up to 100 rows per page and reuse cached results 
 
 ## Client diagnostics
 
+### Diagnose stalled deployments
+
+In the **Dashboard**, open an update, then a group's computer list (double-click **Restart pending** to filter by that state). Select the affected PCs and choose **Diagnose deployment ...**. Or open a PC, select one update, and choose the same action.
+
+For each PC the diagnostic shows its WSUS status for the selected update and last report, Windows Update warnings and errors from the last 48 hours, signed-in sessions, and whether Windows Update reports a pending restart. Events that reference the selected KB or update ID are marked separately. The local restart result is not attributed to a KB. Each run checks up to 25 selected PCs and shows up to 100 events per PC. It does not change approvals or sessions, or restart devices.
+
 ### Check reachability on demand
 
 Select the PCs and click **Check online**. Results appear in the computer list. Click a status dot to see the check time, the IP recorded in WSUS, the addresses returned by DNS, and the ping results.

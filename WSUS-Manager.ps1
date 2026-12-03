@@ -241,7 +241,7 @@ $worker = {
     Import-Module UpdateServices
     $connect = $job.Connect
     $ws = Get-WsusServer @connect
-    $config=if ($job.Mode -notin @('Online check','Windows Update events','Scan sources')) { $ws.GetConfiguration() }
+    $config=if ($job.Mode -notin @('Online check','Windows Update events','Deployment diagnostics','Scan sources')) { $ws.GetConfiguration() }
     $scheme = if ($ws.IsConnectionSecureForApiRemoting) { 'https' } else { 'http' }
     $endpoint = [UriBuilder]::new($scheme,$ws.Name,$ws.PortNumber).Uri.AbsoluteUri
     $expected = if ($job.ClientUrl) { $job.ClientUrl } else { $endpoint }
@@ -590,6 +590,167 @@ $worker = {
                 elseif ($value -eq 1) { 'WSUS' } elseif ($value -eq 0) { 'Windows Update' } else { "Unknown ($value)" }
             "$category updates: $source"
         }
+    }
+    function ReadDeploymentDiagnostics($sinceUtc,$clientId,$updateId,$kbNumbers) {
+        $ErrorActionPreference='Stop'
+        $client=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
+        if (!$clientId -or ([string]$client.SusClientId).Trim('{}') -ne $clientId) {
+            throw 'The remote WSUS client ID does not match the selected computer.'
+        }
+        $stamp=[datetime]::UtcNow.ToString('o')
+        $channel='Microsoft-Windows-WindowsUpdateClient/Operational'
+        $result=[ordered]@{CheckedUtc=$stamp; EventStatus=''; Events=@(); Sessions=@(); SessionStatus=''; RebootStatus=''}
+        try {
+            $filter=@{LogName=$channel;StartTime=$sinceUtc;Level=@(1,2,3)}
+            try { $events=@(Get-WinEvent -FilterHashtable $filter -MaxEvents 101 -ErrorAction Stop) }
+            catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }; $events=@() }
+            if (!$events.Count) {
+                $filter.Remove('Level')
+                try {
+                    $null=Get-WinEvent -FilterHashtable $filter -MaxEvents 1 -ErrorAction Stop
+                    $result.EventStatus='No warning, error or critical events in the window.'
+                } catch {
+                    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+                    $result.EventStatus='No events in the window.'
+                    try {
+                        $log=Get-WinEvent -ListLog $channel -ErrorAction Stop
+                        if ($null -ne $log.RecordCount -and $log.RecordCount -eq 0) { $result.EventStatus='The event log is empty.' }
+                    } catch { }
+                }
+            } else {
+                $kbPattern=@(foreach ($kb in $kbNumbers) {
+                    if ($kb -match '^(?:KB)?(\d+)$') { [regex]::Escape($Matches[1]) }
+                }) -join '|'
+                $result.Events=@(foreach ($event in ($events | Select-Object -First 100)) {
+                    $message=try { [string]$event.Message } catch { '' }
+                    $values=try { [xml]$xml=$event.ToXml(); @($xml.Event.EventData.Data) } catch { @() }
+                    $idPattern='(?i)(?<![\da-f])'+[regex]::Escape($updateId)+'(?![\da-f])'
+                    $related=($message -match $idPattern) -or
+                        (@($values | Where-Object { ([string]$_.'#text') -match $idPattern }).Count -gt 0)
+                    if (!$related -and $kbPattern) {
+                        $kbToken="(?i)\bKB\s*(?:$kbPattern)\b"
+                        $related=($message -match $kbToken) -or
+                            (@($values | Where-Object {
+                                ([string]$_.'#text') -match $kbToken -or
+                                ($_.Name -match '^(?:KB|KBArticle)(?:ID|Number)?$' -and ([string]$_.'#text') -match "^(?:$kbPattern)$")
+                            }).Count -gt 0)
+                    }
+                    $codes=@($values | Where-Object { $_.Name -match '^(?:ErrorCode|HRESULT|ResultCode)$' } |
+                        ForEach-Object { [string]$_.'#text' } | Where-Object { $_ })
+                    if (!$codes.Count) { $codes=@([regex]::Matches($message,'(?i)\b0x[0-9a-f]{8}\b') | ForEach-Object Value) }
+                    [pscustomobject]@{Utc=$event.TimeCreated.ToUniversalTime().ToString('o'); Id=$event.Id
+                        Level=$event.LevelDisplayName; Related=$related; Codes=($codes -join ', '); Message=$message}
+                })
+                $result.EventStatus=if (@($result.Events | Where-Object Related).Count) { 'Found events referencing the selected update.' }
+                    else { 'No events referencing the selected update among the results.' }
+                if ($events.Count -gt 100) { $result.EventStatus+=' Showing only the 100 most recent warnings/errors.' }
+            }
+        } catch { $result.EventStatus="Unable to read events: $($_.Exception.GetBaseException().Message)" }
+        try {
+            # Use WTS rather than parsing localized output from quser.exe.
+            if (!('WsusManager.DeploymentSessions' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace WsusManager {
+    public static class DeploymentSessions {
+        const int WTSUserName = 5;
+        enum State { Active, Connected, ConnectQuery, Shadow, Disconnected, Idle, Listen, Reset, Down, Init }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Session { public int Id; public IntPtr Station; public State State; }
+        [DllImport("wtsapi32.dll", ExactSpelling=true, SetLastError=true)]
+        static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
+        [DllImport("wtsapi32.dll", ExactSpelling=true, SetLastError=true)]
+        static extern bool WTSQuerySessionInformationW(IntPtr server, int id, int info, out IntPtr value, out int bytes);
+        [DllImport("wtsapi32.dll")]
+        static extern void WTSFreeMemory(IntPtr value);
+        public static string[] Read() {
+            IntPtr list;
+            int count;
+            if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            var results = new List<string>();
+            try {
+                for (int i=0; i<count; i++) {
+                    var session = (Session)Marshal.PtrToStructure(IntPtr.Add(list,i*Marshal.SizeOf(typeof(Session))),typeof(Session));
+                    if (session.Id==0 || session.State==State.Listen || session.State==State.Down || session.State==State.Init) continue;
+                    IntPtr data;
+                    int bytes;
+                    if (!WTSQuerySessionInformationW(IntPtr.Zero,session.Id,WTSUserName,out data,out bytes))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    try {
+                        var user=Marshal.PtrToStringUni(data);
+                        if (!String.IsNullOrWhiteSpace(user))
+                            results.Add(String.Format("{0} | Session {1} ({2}) | {3}",user,session.Id,Marshal.PtrToStringUni(session.Station),session.State));
+                    } finally { WTSFreeMemory(data); }
+                }
+            } finally { WTSFreeMemory(list); }
+            return results.ToArray();
+        }
+    }
+}
+'@
+            }
+            $result.Sessions=@([WsusManager.DeploymentSessions]::Read())
+            $result.SessionStatus=if ($result.Sessions.Count) { 'Signed-in users found.' } else { 'No signed-in users.' }
+        } catch { $result.SessionStatus="Unable to query sessions: $($_.Exception.GetBaseException().Message)" }
+        try {
+            $systemInfo=New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop
+            $result.RebootStatus=if ($systemInfo.RebootRequired) { 'Windows Update reports a restart pending (not attributed to a KB).' }
+                else { 'Windows Update does not report a restart pending.' }
+        } catch { $result.RebootStatus="Unable to query restart state: $($_.Exception.GetBaseException().Message)" }
+        [pscustomobject]$result
+    }
+    if ($job.Mode -eq 'Deployment diagnostics') {
+        $updateId=([guid]$job.Options.UpdateId).ToString()
+        $u=Latest $updateId
+        $kbNumbers=@($u.KnowledgebaseArticles | Where-Object { $_ })
+        $since=[datetime]::UtcNow.AddHours(-48)
+        $sessionOptions=New-PSSessionOption -OpenTimeout 10000 -OperationTimeout 30000
+        $processed=0
+        foreach ($r in $job.Rows) {
+            $processed++
+            Write-Progress -Activity 'Deployment diagnostics' -Status "$processed of $($job.Rows.Count) - $($r.Name)"
+            $stamp=[datetime]::UtcNow.ToString('o')
+            $wsus=''; $last='Unavailable'; $connection=''; $live=$null; $c=$null
+            try {
+                $c=$ws.GetComputerTarget([string]$r.Id)
+                if (!$c -or $c.FullDomainName -ne $r.Name) { $c=$null; throw 'The selected WSUS computer changed.' }
+                $last=TimeText $c.LastReportedStatusTime
+                $scope=New-Object Microsoft.UpdateServices.Administration.UpdateScope
+                $record=@($c.GetUpdateInstallationInfoPerUpdate($scope) |
+                    Where-Object { [string]$_.UpdateId -eq $updateId })
+                $wsus=if ($record.Count) {
+                    (@(foreach ($item in $record) { "$($item.UpdateInstallationState) | Approval: $($item.UpdateApprovalAction)" }) |
+                        Sort-Object -Unique) -join '; '
+                } else { 'No WSUS installation record for the selected update.' }
+            } catch { $wsus="Unable to read WSUS status: $($_.Exception.GetBaseException().Message)" }
+            try {
+                if (!$c -or !(ResolveClientAddress $c).OK) { throw 'WSUS and DNS could not verify the selected computer.' }
+                $remote=@{ComputerName=$c.FullDomainName; Authentication='Kerberos'; SessionOption=$sessionOptions
+                    ScriptBlock=${function:ReadDeploymentDiagnostics}
+                    ArgumentList=@($since,'','', $null); ErrorAction='Stop'}
+                $remote.ArgumentList[1]=[string]$c.Id
+                $remote.ArgumentList[2]=$updateId
+                $remote.ArgumentList[3]=$kbNumbers
+                $live=Invoke-Command @remote
+                if (!$live) { throw 'No diagnostic results were returned.' }
+                $connection='Connected'
+            } catch {
+                $detail=$_.Exception.GetBaseException().Message
+                $connection=if ($_.CategoryInfo.Category -in @('PermissionDenied','SecurityError','AuthenticationError') -or
+                    $_.Exception.ErrorCode -eq -2147024891 -or $_.Exception -is [UnauthorizedAccessException]) {
+                    "Access denied: $detail"
+                } elseif ($_.Exception -is [System.Management.Automation.Remoting.PSRemotingTransportException]) {
+                    "Unreachable over WinRM (offline or blocked): $detail"
+                } else { "Not verified: $detail" }
+            }
+            [pscustomobject]@{Target=$r.Name; KB=($kbNumbers -join ', '); Title=$u.Title; UpdateId=$updateId
+                CheckedUtc=$stamp; SinceUtc=$since.ToString('o'); Wsus=$wsus; LastReport=$last; Connection=$connection; Live=$live}
+        }
+        return
     }
     if ($job.Mode -eq 'Scan sources') {
         foreach ($plan in $job.Rows) {
@@ -2424,7 +2585,7 @@ function StopWork {
 }
 function StartWork($mode,$rows=@(),$fingerprint='',$options=@{}) {
     if ($script:active) { return }
-    $cancellable=$mode -in @('Groups','Updates','Clients','Audit log','Reporting status','Deployment scope','Online check','ReAdd check','ReAdd preview','Windows Update events','Scan sources')
+    $cancellable=$mode -in @('Groups','Updates','Clients','Audit log','Reporting status','Deployment scope','Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics','Scan sources')
     if ($cancellable -and $retiringWork.Count -ge 2) {
         $hint.Text='Two canceled requests are still finishing. Try again once one finishes.'
         return
@@ -2432,7 +2593,7 @@ function StartWork($mode,$rows=@(),$fingerprint='',$options=@{}) {
     if ($script:dirty -and $mode -in @('Updates','Approval','Deployment scope')) { Notice 'Save your exclusion changes first.'; return }
     $ids = @($groupBox.CheckedItems | ForEach-Object { $_.Id })
     if ($mode -in @('Updates','Clients','Approval','Remove','Remote scan','Deployment scope','ReAdd check','ReAdd preview') -and !$ids.Count) { Notice 'Select at least one group on the left.'; return }
-    if ($mode -in @('Online check','ReAdd check','ReAdd preview','Windows Update events') -and !$rows.Count) { return }
+    if ($mode -in @('Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics') -and !$rows.Count) { return }
     $request = @{Mode=$mode; Groups=$ids; Rows=$rows; Days=[int]$days.Value; Connect=$connect
         Folder=$folder; Directory=$LogDirectory; ClientUrl=[string]$ClientWsusUrl
         From=$from.Value.Date; Until=$until.Value.Date.AddDays(1); UserFilter=$userText.Text; Query=$queryText.Text
@@ -2461,7 +2622,7 @@ $timer.Add_Tick({
     if (!$work) { return }
     if (!$work.Async.IsCompleted) {
         if ($work.Mode -eq 'Online check') { ReceiveOnlineResults $work }
-        if ($work.Mode -in @('Updates','Windows Update events')) {
+        if ($work.Mode -in @('Updates','Windows Update events','Deployment diagnostics')) {
             $progress=$work.PS.Streams.Progress
             if ($progress.Count) { $hint.Text="$($work.Mode): $($progress[$progress.Count-1].StatusDescription)" }
         }
@@ -2488,6 +2649,7 @@ $timer.Add_Tick({
             'Windows Update events' {
                 ShowEventResults $result $work.Request.Options.Hours
             }
+            'Deployment diagnostics' { ShowDeploymentDiagnostics $result }
             'Scan sources' {
                 $lines=@(foreach ($r in $result) { "$($r.Name) | $($r.Status)"; $r.Details; '' })
                 [void](Preview 'Configured update sources' $lines $null)
@@ -2589,7 +2751,7 @@ $timer.Add_Tick({
         }
         if ($work.Request.AuditState.Error) { $hint.Text+=' | Central log unavailable. Used the local log.' }
     } catch {
-        if ($work.Mode -notin @('Reporting status','Audit log','Deployment scope','Online check','ReAdd check','ReAdd preview','Log location','Save exclusions','Windows Update events','Scan sources')) {
+        if ($work.Mode -notin @('Reporting status','Audit log','Deployment scope','Online check','ReAdd check','ReAdd preview','Log location','Save exclusions','Windows Update events','Deployment diagnostics','Scan sources')) {
             Clear-UpdateList; ClearClientTable
         }
         $message = $_.Exception.GetBaseException().Message
@@ -2721,6 +2883,39 @@ function GetReportComputerTargets {
         }
     }
 }
+function GetDeploymentDiagnosticRequest($query,$selectedRow,$checkedTargets) {
+    if ($query.Kind -eq 'Computer list' -and $query.Id -and $checkedTargets.Count) {
+        return @{UpdateId=$query.Id; Targets=@($checkedTargets)}
+    }
+    if ($query.Kind -eq 'PC' -and $query.Id -and $selectedRow.Next -eq 'Update') {
+        return @{UpdateId=$selectedRow.Id; Targets=@([pscustomobject]@{Id=$query.Id;Name=$query.Label})}
+    }
+}
+function ReportDeploymentRequest {
+    if ($reportTable.Pending -or $reportTable.Delay.Enabled -or !$script:reportData) { return }
+    $selected=if ($reportList.SelectedItems.Count) { $reportList.SelectedItems[0].Tag }
+    GetDeploymentDiagnosticRequest $script:reportQuery $selected @(GetReportComputerTargets)
+}
+function ShowDeploymentDiagnostics($results) {
+    $lines=@(foreach ($r in $results) {
+        "=== $($r.Target) | $($r.Title) | KB: $($r.KB) | Update ID: $($r.UpdateId) ==="
+        "WSUS at $($r.CheckedUtc): $($r.Wsus) | Last WSUS report (local): $($r.LastReport)"
+        "Endpoint (Kerberos WinRM): $($r.Connection)"
+        if (!$r.Live) { 'Live checks were not run or were not returned.'; ''; continue }
+        $live=$r.Live
+        "Windows Update operational log at $($live.CheckedUtc) (since $($r.SinceUtc)): $($live.EventStatus)"
+        "Windows session API at $($live.CheckedUtc): $($live.SessionStatus)"
+        $live.Sessions
+        "Windows Update Agent at $($live.CheckedUtc): $($live.RebootStatus)"
+        foreach ($event in ($live.Events | Sort-Object -Property @{Expression='Related';Descending=$true},@{Expression='Utc';Descending=$true})) {
+            $association=if ($event.Related) { 'References selected update' } else { 'No explicit reference to selected update' }
+            "$($event.Utc) | Event $($event.Id) | $($event.Level) | $association | Code: $($event.Codes)"
+            $event.Message
+        }
+        ''
+    })
+    [void](Preview 'Deployment diagnostics (read-only)' $lines $null)
+}
 function ReportDisplayRows($data) {
     $slot=$indexes[$script:reportSelectionKey]
     $snapshot=if ($slot -and $slot.Snapshot.Stamp -eq $data.Stamp) { $slot.Snapshot }
@@ -2782,6 +2977,8 @@ function UpdateReportControls {
     $hasTarget=($script:reportQuery.Kind -eq 'PC' -and [bool]$script:reportQuery.Id) -or $selectedCount -gt 0 -or
         ($reportList.SelectedItems.Count -gt 0 -and $reportList.SelectedItems[0].Tag.Next -eq 'PC')
     $reportOnlineButton.Enabled=$hasTarget; $reportEventsButton.Enabled=$hasTarget
+    $reportDiagnosticsButton.Visible=$script:reportQuery.Kind -in @('PC','Computer list')
+    $reportDiagnosticsButton.Enabled=$reportDiagnosticsButton.Visible -and [bool](ReportDeploymentRequest)
     $reportOnlineStatus.Visible=$script:reportQuery.Kind -eq 'PC'
     if ($reportOnlineStatus.Visible) {
         $info=OnlineFor $script:reportQuery.Id $script:reportQuery.Label; $label=OnlineLabel $info
@@ -3048,6 +3245,12 @@ $reportOnlineStatus.Add_LinkClicked({ ShowOnlineDetails $script:reportQuery.Id $
 $reportFooter.Controls.Add($reportOnlineStatus)
 $reportEventsButton=Button $reportFooter 'Windows Update events ...' {
     OpenEventQuery @(GetReportComputerTargets)
+} -PassThru
+$reportDiagnosticsButton=Button $reportFooter 'Diagnose deployment ...' {
+    $diagnosticRequest=ReportDeploymentRequest
+    if (!$diagnosticRequest) { return }
+    if ($diagnosticRequest.Targets.Count -gt 25) { Notice 'Select at most 25 computers per diagnostic run.'; return }
+    StartWork 'Deployment diagnostics' $diagnosticRequest.Targets '' @{UpdateId=$diagnosticRequest.UpdateId}
 } -PassThru
 $reportSelectAll=[Windows.Forms.CheckBox]::new()
 $reportSelectAll.Text='Select all computers'; $reportSelectAll.AutoSize=$true; $reportSelectAll.Margin=$supersededFilter.Margin

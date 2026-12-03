@@ -511,4 +511,139 @@ function ScriptAssignment($variable) {
     Assert-Equal $unmatched.Count 0 'An unmatched search must display no rows'
 }
 
+& {
+    . (Definition 'ReadDeploymentDiagnostics')
+    Add-Type -TypeDefinition @'
+namespace WsusManager {
+    public static class DeploymentSessions {
+        public static string[] Users = new string[0];
+        public static bool Denied;
+        public static string[] Read() {
+            if (Denied) throw new System.UnauthorizedAccessException("Sessions denied");
+            return Users;
+        }
+    }
+}
+'@
+    $updateId='7cc34082-70cf-44ab-8e0f-560d50157199'
+    $fixture=@{Calls=0; Mode='Result'; Reboot=$true; Client='fixture-client'}
+    function Get-ItemProperty($path) { @{SusClientId=$fixture.Client} }
+    function New-Object {
+        param($ComObject)
+        if ($ComObject -ne 'Microsoft.Update.SystemInfo') { throw 'Unexpected COM class' }
+        @{RebootRequired=$fixture.Reboot}
+    }
+    function Get-WinEvent {
+        [CmdletBinding()]
+        param($FilterHashtable,$MaxEvents,$ListLog)
+        $fixture.Calls++
+        if ($fixture.Mode -eq 'Denied') { throw [UnauthorizedAccessException]::new('Log denied') }
+        if ($ListLog) { return @{RecordCount=0} }
+        if ($fixture.Mode -eq 'Empty' -or ($fixture.Mode -eq 'Information' -and $FilterHashtable.Level)) {
+            Write-Error -ErrorId 'NoMatchingEventsFound' -Message 'No events'; return
+        }
+        if ($fixture.Mode -eq 'Information') { return @{Id=19} }
+        foreach ($id in 1..101) {
+            $msg=switch ($id) { 1 { 'Update failed' }; 2 { 'KB 500001 failed' }; default { 'KB5000011 failed 0x80240001' } }
+            $event=[pscustomobject]@{Id=$id; TimeCreated=[datetime]::UtcNow; LevelDisplayName='Error'; Message=$msg; Xml='<Event />'}
+            if ($id -eq 1) { $event.Xml="<Event><EventData><Data Name='updateGuid'>{$updateId}</Data><Data Name='errorCode'>0x80240022</Data></EventData></Event>" }
+            $event | Add-Member ScriptMethod ToXml { $this.Xml }
+            $event
+        }
+    }
+    $since=[datetime]::UtcNow.AddHours(-48)
+    [WsusManager.DeploymentSessions]::Users=@('user | Session 2 (RDP) | Disconnected')
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @('500001')
+    Assert-Equal $out.Events.Count 100 'At most 100 events per endpoint are shown'
+    Assert-Equal ($out.EventStatus -like '*most recent*') $true 'The UI must disclose truncated event results'
+    Assert-Equal $out.Events[0].Related $true 'A structured GUID links an event'
+    Assert-Equal $out.Events[0].Codes '0x80240022' 'Structured event error code is shown'
+    Assert-Equal $out.Events[1].Related $true 'A complete KB token links an event'
+    Assert-Equal $out.Events[2].Related $false 'A longer KB that shares a prefix must not match'
+    Assert-Equal $out.Events[2].Codes '0x80240001' 'Text-only event error code is shown'
+    Assert-Equal $out.Sessions[0] 'user | Session 2 (RDP) | Disconnected' 'Disconnected sessions remain visible'
+    Assert-Equal ($out.RebootStatus -like '*not attributed*') $true 'A system-wide restart must never be attributed to a KB'
+
+    $fixture.Mode='Empty'; $fixture.Reboot=$false
+    [WsusManager.DeploymentSessions]::Users=@()
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @()
+    Assert-Equal $out.EventStatus 'The event log is empty.' 'An empty channel is distinct from unmatched warnings'
+    Assert-Equal $out.SessionStatus 'No signed-in users.' 'A successful empty session query must be explicit'
+    Assert-Equal ($out.RebootStatus -like '*does not report*') $true 'No restart must be distinct from an unavailable query'
+
+    $fixture.Mode='Information'
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @()
+    Assert-Equal $out.EventStatus 'No warning, error or critical events in the window.' 'An informational-only log is not empty'
+
+    $fixture.Mode='Denied'; [WsusManager.DeploymentSessions]::Denied=$true
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @()
+    Assert-Equal ($out.EventStatus -like 'Unable to read events:*') $true 'Log access failure must not be presented as an empty log'
+    Assert-Equal ($out.SessionStatus -like 'Unable to query sessions:*') $true 'Session access failure must not imply no users'
+    $calls=$fixture.Calls; $rejected=$false
+    try { ReadDeploymentDiagnostics $since 'wrong-client' $updateId @() } catch { $rejected=$true }
+    Assert-Equal $rejected $true 'The endpoint must verify the selected WSUS client identity'
+    Assert-Equal $fixture.Calls $calls 'An identity mismatch must not read the log'
+}
+
+& {
+    . (Definition 'GetDeploymentDiagnosticRequest')
+    $devices=@(@{Id='pc-a'},@{Id='pc-c'})
+    $request=GetDeploymentDiagnosticRequest @{Kind='Computer list';Id='update-1'} $null $devices
+    Assert-Equal $request.UpdateId 'update-1' 'Computer list retains the selected update'
+    Assert-Equal ($request.Targets.Id -join ',') 'pc-a,pc-c' 'The request is restricted to the supplied selection'
+    $request=GetDeploymentDiagnosticRequest @{Kind='PC';Id='pc-b';Label='pc-b.example'} @{Next='Update';Id='update-2'} @()
+    Assert-Equal $request.UpdateId 'update-2' 'PC drilldown takes the highlighted update'
+    Assert-Equal $request.Targets[0].Name 'pc-b.example' 'PC drilldown takes only that computer'
+    Assert-Equal (GetDeploymentDiagnosticRequest @{Kind='PC';Id='pc-b'} $null @()) $null 'A PC without a selected update cannot run diagnostics'
+    Assert-Equal (GetDeploymentDiagnosticRequest @{Kind='Computer list';Id='update-1'} $null @()) $null 'An empty target selection cannot run diagnostics'
+}
+
+& {
+    . (Definition 'TimeText')
+    $updateId='7cc34082-70cf-44ab-8e0f-560d50157199'
+    $calls=[Collections.Generic.List[string]]::new()
+    $computer=[pscustomobject]@{LastReportedStatusTime=[datetime]::UtcNow}
+    $computer | Add-Member ScriptMethod GetUpdateInstallationInfoPerUpdate {
+        @{UpdateId=$updateId;UpdateInstallationState='InstalledPendingReboot';UpdateApprovalAction='Install'}
+        @{UpdateId=[guid]::Empty;UpdateInstallationState='Failed';UpdateApprovalAction='Install'}
+    }
+    $ws=[pscustomobject]@{}
+    $ws | Add-Member ScriptMethod GetComputerTarget {
+        param($id)
+        $computer | Add-Member NoteProperty FullDomainName "$id.example" -Force
+        $computer | Add-Member NoteProperty Id $id -Force
+        $computer
+    }
+    function Latest($id) { @{Title='Selected update';KnowledgebaseArticles=@('500001','500002')} }
+    function ResolveClientAddress($c) { @{OK=($c.Id -ne 'unverified')} }
+    function New-Object($type) { @{} }
+    function New-PSSessionOption($OpenTimeout,$OperationTimeout) { @{} }
+    function ReadDeploymentDiagnostics {}
+    function Invoke-Command {
+        [CmdletBinding()]
+        param($ComputerName,$Authentication,$SessionOption,$ScriptBlock,$ArgumentList)
+        $calls.Add($ComputerName)
+        if ($ComputerName -like 'denied.*') { throw [UnauthorizedAccessException]::new('Access denied') }
+        if ($ComputerName -like 'offline.*') { throw [Management.Automation.Remoting.PSRemotingTransportException]::new('No WinRM connection') }
+        Assert-Equal $Authentication 'Kerberos' 'Live checks must preserve Kerberos authentication'
+        Assert-Equal $ArgumentList[1] 'selected' 'The expected client ID must travel with the request'
+        Assert-Equal $ArgumentList[2] $updateId 'The chosen update ID must travel with the request'
+        Assert-Equal ($ArgumentList[3] -join ',') '500001,500002' 'The complete KB array must travel as one argument'
+        [pscustomobject]@{CheckedUtc='time';EventStatus='OK'}
+    }
+    $job=@{Mode='Deployment diagnostics';Options=@{UpdateId=$updateId}; Rows=@(
+        foreach ($id in 'selected','denied','offline','unverified') { @{Id=$id;Name="$id.example"} }
+    )}
+    $branch=$ast.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$job.Mode -eq ''Deployment diagnostics'''},$true)
+    $results=@(& ([scriptblock]::Create($branch.Extent.Text)))
+    Assert-Equal $results.Count 4 'Each selected PC receives a result even if live checks cannot run'
+    Assert-Equal ($calls -join ',') 'selected.example,denied.example,offline.example' 'Only identity-checked selected devices are contacted'
+    Assert-Equal $results[0].Connection 'Connected' 'Successful connection must be explicit'
+    Assert-Equal $results[0].Wsus 'InstalledPendingReboot | Approval: Install' 'WSUS state is scoped to the requested update'
+    Assert-Equal ($results[1].Connection -like 'Access denied:*') $true 'Permission denial must not look like an offline PC'
+    Assert-Equal ($results[2].Connection -like 'Unreachable over WinRM*') $true 'A transport failure is independent of log contents'
+    Assert-Equal ($results[3].Connection -like 'Not verified:*') $true 'DNS mismatch must not be presented as an offline PC'
+    Assert-Equal $results[3].Live $null 'A DNS mismatch must prevent all live queries'
+}
+
 Write-Output 'WSUS-Manager regression checks passed.'
