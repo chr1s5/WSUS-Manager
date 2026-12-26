@@ -6,6 +6,17 @@ $scriptPath=Join-Path $PSScriptRoot 'WSUS-Manager.ps1'
 $ast=[Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$tokens,[ref]$parseErrors)
 if ($parseErrors) { throw ($parseErrors.Message -join [Environment]::NewLine) }
 
+# Copying the script from a browser or piping it to Out-File -Encoding UTF8 keeps an existing byte order mark as text
+# and prepends another one. Windows PowerShell then rejects CmdletBinding and param.
+$copy=[IO.Path]::GetTempFileName()
+try {
+    $text=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($scriptPath))
+    if ($text -match '[^\x00-\x7F]') { throw 'WSUS-Manager.ps1 must stay plain ASCII without a byte order mark.' }
+    [IO.File]::WriteAllText($copy,$text,[Text.UTF8Encoding]::new($true))
+    [void][Management.Automation.Language.Parser]::ParseFile($copy,[ref]$tokens,[ref]$parseErrors)
+    if ($parseErrors) { throw "A copied script no longer starts: $($parseErrors[0].Message)" }
+} finally { [IO.File]::Delete($copy) }
+
 function Assert-Equal($actual,$expected,$description) {
     if ($actual -ne $expected) { throw "$description. Expected '$expected', received '$actual'." }
 }
@@ -644,6 +655,41 @@ namespace WsusManager {
     Assert-Equal ($results[2].Connection -like 'Unreachable over WinRM*') $true 'A transport failure is independent of log contents'
     Assert-Equal ($results[3].Connection -like 'Not verified:*') $true 'DNS mismatch must not be presented as an offline PC'
     Assert-Equal $results[3].Live $null 'A DNS mismatch must prevent all live queries'
+}
+
+& {
+    . (Definition 'Write-Audit')
+    . (Definition 'AddWorkerCommand')
+    . (ScriptAssignment '$invokeWorker')
+    $log=Join-Path ([IO.Path]::GetTempPath()) ('WSUS-WorkerTest-'+[guid]::NewGuid()+'.jsonl')
+    $request=@{Mode='Groups';Log=$log;Server='fixture';Operation='probe';LocalLog=$log;AuditState=@{Error=''}}
+    function InvokeFixture($worker) {
+        $ps=[powershell]::Create()
+        try {
+            AddWorkerCommand $ps $request
+            $ps.EndInvoke($ps.BeginInvoke())
+        } finally { $ps.Dispose() }
+    }
+    try {
+        $failure=''
+        try { [void](InvokeFixture { param($job) throw "No connection for $($job.Mode)" }) }
+        catch { $failure=$_.Exception.GetBaseException().Message }
+        Assert-Equal $failure 'No connection for Groups' 'A failed background operation must reach the console instead of returning no entries'
+        $entry=ConvertFrom-Json ([IO.File]::ReadAllText($log))
+        Assert-Equal $entry.status 'Aborted' 'A failed background operation must be audited'
+        Assert-Equal @(InvokeFixture { param($job) 'first'; 'second' }).Count 2 'A successful background operation must return its results'
+    } finally { if ([IO.File]::Exists($log)) { [IO.File]::Delete($log) } }
+}
+
+& {
+    . (Definition 'ErrorText')
+    Add-Type -TypeDefinition 'public class WsusInvalidServerException : System.Exception { }'
+    $connect=@{}
+    $text=ErrorText ([Exception]::new('outer',[WsusInvalidServerException]::new()))
+    Assert-Equal ($text -like '*-Server*') $true 'A start without a local WSUS server must name the missing parameter'
+    $connect=@{Name='wsus.example';PortNumber=8531}
+    Assert-Equal ((ErrorText ([WsusInvalidServerException]::new())) -like '*wsus.example:8531*') $true 'A wrong server must be named with its port'
+    Assert-Equal (ErrorText ([Exception]::new('outer',[Exception]::new('inner')))) 'inner' 'Other failures must keep their original message'
 }
 
 Write-Output 'WSUS-Manager regression checks passed.'

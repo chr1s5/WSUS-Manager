@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 [CmdletBinding()]
 param(
     [string]$Server, [switch]$UseSsl,
@@ -1276,7 +1276,8 @@ namespace WsusManager {
 }
 
 $invokeWorker={
-    param($definition,$request)
+    param($definition,$request,$auditDefinition)
+    ${function:Write-Audit}=$auditDefinition
     try { & ([scriptblock]::Create($definition)) $request }
     catch {
         $failure=$_
@@ -2583,6 +2584,17 @@ function StopWork {
     $hint.Text="$($work.Mode): query canceled."
     if ($work.Stop -and !$work.Stop.IsCompleted) { $hint.Text+=' WSUS request is still finishing in the background.' }
 }
+function ErrorText($exception) {
+    $cause=$exception.GetBaseException()
+    if ($cause.GetType().Name -ne 'WsusInvalidServerException') { return $cause.Message }
+    if ($connect.Name) { return "No WSUS service was found at $($connect.Name):$($connect.PortNumber). Check -Server, -Port and -UseSsl." }
+    "No WSUS server is installed on $env:COMPUTERNAME. Start the manager with -Server and the DNS name of your WSUS server."
+}
+function AddWorkerCommand($ps,$request) {
+    # Keep this a single statement. After AddStatement, EndInvoke no longer throws when the worker fails.
+    [void]$ps.AddScript($invokeWorker.ToString()).AddArgument($worker.ToString()).AddArgument($request)
+    [void]$ps.AddArgument(${function:Write-Audit}.ToString())
+}
 function StartWork($mode,$rows=@(),$fingerprint='',$options=@{}) {
     if ($script:active) { return }
     $cancellable=$mode -in @('Groups','Updates','Clients','Audit log','Reporting status','Deployment scope','Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics','Scan sources')
@@ -2605,9 +2617,7 @@ function StartWork($mode,$rows=@(),$fingerprint='',$options=@{}) {
     if ($mode -eq 'Online check') { $request.OnlineQueue=[Collections.Concurrent.ConcurrentQueue[object]]::new() }
     $ps = [powershell]::Create()
     try {
-        $auditDefinition = "function Write-Audit {`n" + ${function:Write-Audit}.ToString() + "`n}"
-        [void]$ps.AddScript($auditDefinition).AddStatement()
-        [void]$ps.AddScript($invokeWorker.ToString()).AddArgument($worker.ToString()).AddArgument($request)
+        AddWorkerCommand $ps $request
         $async = $ps.BeginInvoke()
         $script:active = @{PS=$ps; Async=$async; Mode=$mode; Operation=$request.Operation; Request=$request; Cancellable=$cancellable; Received=0}
         if ($mode -eq 'Online check') { $script:active.OnlineSeen=@{} }
@@ -2754,7 +2764,7 @@ $timer.Add_Tick({
         if ($work.Mode -notin @('Reporting status','Audit log','Deployment scope','Online check','ReAdd check','ReAdd preview','Log location','Save exclusions','Windows Update events','Deployment diagnostics','Scan sources')) {
             Clear-UpdateList; ClearClientTable
         }
-        $message = $_.Exception.GetBaseException().Message
+        $message = ErrorText $_.Exception
         $hint.Text = "Error during $($work.Mode)"
         if ($work.Mode -eq 'Groups') { $banner.Text="Connection failed   |   $script:auditServer" }
         foreach ($warning in $work.PS.Streams.Warning) { $message+="`n$($warning.Message)" }
@@ -3387,7 +3397,7 @@ $reportTimer.Add_Tick({
             if ($script:reportPath -eq $j.Path) {
                 if ($script:reportData) { ShowReportData $script:reportData }
                 else { $reportNote.Text=$script:reportQuery.Label }
-                $reportNote.Text+=" | Refresh failed: $($_.Exception.GetBaseException().Message)"
+                $reportNote.Text+=" | Refresh failed: $(ErrorText $_.Exception)"
             }
         } finally { $j.PS.Dispose(); $script:reportJob=$null; UpdateReportControls }
         $script:reportNext=[datetime]::UtcNow.AddSeconds(30)

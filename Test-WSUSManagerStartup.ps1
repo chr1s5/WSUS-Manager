@@ -66,13 +66,14 @@ $probeTimer.Add_Tick({
             foreach ($t in (ProbeTexts $f)) { if (!$probeSeen.ContainsKey($t)) { $probeSeen[$t]=1; Write-Host ("PROBE {0:N1}s {1}" -f $age,$t) } }
             if ($f.GetType().Name -like '*ThreadException*') { Write-Host "PROBE EXCEPTIONDIALOG"; $f.Close() }
         }
+        if ($age -gt $Seconds*0.6) { $probeSteps.N++; if ($probeSteps.N % 5 -eq 1) { Write-Host "PROBE FORMS $(@($forms | ForEach-Object { $_.Text }) -join ' ; ')" } }
         $main=$forms | Where-Object { $_.Text -like 'WSUS Manager v*' } | Select-Object -First 1
         if ($main -and $age -gt $Seconds*0.6) {
             $tabControl=$main.Controls | ForEach-Object { if ($_ -is [Windows.Forms.SplitContainer]) { $_.Panel2.Controls[0] } }
             if ($probeSteps.Tab -lt $tabControl.TabPages.Count-1 -and $tabControl.Enabled) {
                 $probeSteps.Tab++; $tabControl.SelectedIndex=$probeSteps.Tab
                 Write-Host "PROBE TAB $($tabControl.SelectedTab.Text)"
-            }
+            } elseif ($probeSteps.N % 5 -eq 1) { Write-Host "PROBE WAIT step=$($probeSteps.Tab) count=$($tabControl.TabPages.Count) enabled=$($tabControl.Enabled)" }
         }
         if ($age -gt $Seconds) {
             foreach ($f in $forms) { if (!$f.Modal -or $f.Text -notlike 'WSUS Manager v*') { $f.Close() } }
@@ -112,7 +113,12 @@ switch ($Scenario) {
         Run 'Module, unknown remote server' 'de-DE' @{Server='wsus.invalid';UseSsl=$true}
     }
     'wsus' {
-        & $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices -IncludeManagementTools | Format-List Success,RestartNeeded,ExitCode; New-Item C:\WSUS -ItemType Directory -Force | Out-Null; & "C:\Program Files\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS; Get-WsusServer | Format-List *'
+        Install-WindowsFeature UpdateServices -IncludeManagementTools | Format-List Success,ExitCode | Out-String | Write-Host
+        New-Item C:\WSUS -ItemType Directory -Force | Out-Null
+        & "$env:ProgramFiles\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS | Out-String | Write-Host
+        $server=Get-WsusServer
+        foreach ($name in 'Pilot','Produktion') { [void]$server.CreateComputerTargetGroup($name) }
+        $server | Format-List Name,PortNumber,Version | Out-String | Write-Host
         Run 'Real WSUS, first start' 'de-DE'
         Run 'Real WSUS, second start' 'de-DE'
         Run 'Real WSUS, explicit server' 'de-DE' @{Server=$env:COMPUTERNAME}

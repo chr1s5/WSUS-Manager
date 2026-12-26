@@ -35,6 +35,14 @@ git clone https://github.com/chr1s5/WSUS-Manager.git
 Set-Location .\WSUS-Manager
 ```
 
+Windows markiert heruntergeladene Dateien und blockiert sie je nach Ausführungsrichtlinie mit „ist nicht digital signiert“. Prüfe das Skript und hebe die Markierung nach dem Entpacken auf.
+
+```powershell
+Unblock-File .\WSUS-Manager.ps1
+```
+
+Kopiere den Quelltext nicht aus dem Browser in eine neue Datei. Bei Version 1.1.0 kann der Start sonst mit `Unexpected attribute 'CmdletBinding'` abbrechen. Lade in diesem Fall die Datei erneut herunter.
+
 Ersetze `wsus.example.org` durch den DNS-Namen deines WSUS-Servers. Beide Beispiele verbinden sich per HTTPS auf Port `8531`.
 
 ### Mit Windows PowerShell 5.1 starten
