@@ -241,7 +241,7 @@ $worker = {
     Import-Module UpdateServices
     $connect = $job.Connect
     $ws = Get-WsusServer @connect
-    $config=if ($job.Mode -notin @('Online check','Windows Update events','Deployment diagnostics','Scan sources')) { $ws.GetConfiguration() }
+    $config=if ($job.Mode -notin @('Online check','Windows Update events','Deployment diagnostics','Scan sources','Restart preview','Restart devices','Restart check')) { $ws.GetConfiguration() }
     $scheme = if ($ws.IsConnectionSecureForApiRemoting) { 'https' } else { 'http' }
     $endpoint = [UriBuilder]::new($scheme,$ws.Name,$ws.PortNumber).Uri.AbsoluteUri
     $expected = if ($job.ClientUrl) { $job.ClientUrl } else { $endpoint }
@@ -591,7 +591,56 @@ $worker = {
             "$category updates: $source"
         }
     }
-    function ReadDeploymentDiagnostics($sinceUtc,$clientId,$updateId,$kbNumbers) {
+    function ReadUserSessions {
+        # Use WTS rather than parsing localized output from quser.exe.
+        if (!('WsusManager.DeploymentSessions' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace WsusManager {
+    public static class DeploymentSessions {
+        const int WTSUserName = 5;
+        enum State { Active, Connected, ConnectQuery, Shadow, Disconnected, Idle, Listen, Reset, Down, Init }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Session { public int Id; public IntPtr Station; public State State; }
+        [DllImport("wtsapi32.dll", ExactSpelling=true, SetLastError=true)]
+        static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
+        [DllImport("wtsapi32.dll", ExactSpelling=true, SetLastError=true)]
+        static extern bool WTSQuerySessionInformationW(IntPtr server, int id, int info, out IntPtr value, out int bytes);
+        [DllImport("wtsapi32.dll")]
+        static extern void WTSFreeMemory(IntPtr value);
+        public static string[] Read() {
+            IntPtr list;
+            int count;
+            if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            var results = new List<string>();
+            try {
+                for (int i=0; i<count; i++) {
+                    var session = (Session)Marshal.PtrToStructure(IntPtr.Add(list,i*Marshal.SizeOf(typeof(Session))),typeof(Session));
+                    if (session.Id==0 || session.State==State.Listen || session.State==State.Down || session.State==State.Init) continue;
+                    IntPtr data;
+                    int bytes;
+                    if (!WTSQuerySessionInformationW(IntPtr.Zero,session.Id,WTSUserName,out data,out bytes))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    try {
+                        var user=Marshal.PtrToStringUni(data);
+                        if (!String.IsNullOrWhiteSpace(user))
+                            results.Add(String.Format("{0} | Session {1} ({2}) | {3}",user,session.Id,Marshal.PtrToStringUni(session.Station),session.State));
+                    } finally { WTSFreeMemory(data); }
+                }
+            } finally { WTSFreeMemory(list); }
+            return results.ToArray();
+        }
+    }
+}
+'@
+        }
+        [WsusManager.DeploymentSessions]::Read()
+    }
+    function ReadDeploymentDiagnostics($sinceUtc,$clientId,$updateId,$kbNumbers,$readSessions) {
         $ErrorActionPreference='Stop'
         $client=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
         if (!$clientId -or ([string]$client.SusClientId).Trim('{}') -ne $clientId) {
@@ -647,53 +696,7 @@ $worker = {
             }
         } catch { $result.EventStatus="Unable to read events: $($_.Exception.GetBaseException().Message)" }
         try {
-            # Use WTS rather than parsing localized output from quser.exe.
-            if (!('WsusManager.DeploymentSessions' -as [type])) {
-                Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-namespace WsusManager {
-    public static class DeploymentSessions {
-        const int WTSUserName = 5;
-        enum State { Active, Connected, ConnectQuery, Shadow, Disconnected, Idle, Listen, Reset, Down, Init }
-        [StructLayout(LayoutKind.Sequential)]
-        struct Session { public int Id; public IntPtr Station; public State State; }
-        [DllImport("wtsapi32.dll", ExactSpelling=true, SetLastError=true)]
-        static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
-        [DllImport("wtsapi32.dll", ExactSpelling=true, SetLastError=true)]
-        static extern bool WTSQuerySessionInformationW(IntPtr server, int id, int info, out IntPtr value, out int bytes);
-        [DllImport("wtsapi32.dll")]
-        static extern void WTSFreeMemory(IntPtr value);
-        public static string[] Read() {
-            IntPtr list;
-            int count;
-            if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            var results = new List<string>();
-            try {
-                for (int i=0; i<count; i++) {
-                    var session = (Session)Marshal.PtrToStructure(IntPtr.Add(list,i*Marshal.SizeOf(typeof(Session))),typeof(Session));
-                    if (session.Id==0 || session.State==State.Listen || session.State==State.Down || session.State==State.Init) continue;
-                    IntPtr data;
-                    int bytes;
-                    if (!WTSQuerySessionInformationW(IntPtr.Zero,session.Id,WTSUserName,out data,out bytes))
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    try {
-                        var user=Marshal.PtrToStringUni(data);
-                        if (!String.IsNullOrWhiteSpace(user))
-                            results.Add(String.Format("{0} | Session {1} ({2}) | {3}",user,session.Id,Marshal.PtrToStringUni(session.Station),session.State));
-                    } finally { WTSFreeMemory(data); }
-                }
-            } finally { WTSFreeMemory(list); }
-            return results.ToArray();
-        }
-    }
-}
-'@
-            }
-            $result.Sessions=@([WsusManager.DeploymentSessions]::Read())
+            $result.Sessions=@(& ([scriptblock]::Create($readSessions)))
             $result.SessionStatus=if ($result.Sessions.Count) { 'Signed-in users found.' } else { 'No signed-in users.' }
         } catch { $result.SessionStatus="Unable to query sessions: $($_.Exception.GetBaseException().Message)" }
         try {
@@ -702,6 +705,108 @@ namespace WsusManager {
                 else { 'Windows Update does not report a restart pending.' }
         } catch { $result.RebootStatus="Unable to query restart state: $($_.Exception.GetBaseException().Message)" }
         [pscustomobject]$result
+    }
+    # Runs on the endpoint. Without $request it only reads the state for the preview.
+    function RestartEndpoint($clientId,$readSessions,$request,$approvedSessions,$unknownApproved) {
+        $ErrorActionPreference='Stop'
+        $client=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
+        if (!$clientId -or ([string]$client.SusClientId).Trim('{}') -ne $clientId) {
+            throw 'The remote WSUS client ID does not match the selected computer.'
+        }
+        $boot=(Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+        $state=[ordered]@{BootUtc=$boot.ToUniversalTime().ToString('o'); CheckedUtc=''; Sessions=@(); SessionsKnown=$false
+            SessionStatus=''; RebootStatus=''; Requested=$false}
+        try {
+            $state.Sessions=@(& ([scriptblock]::Create($readSessions)))
+            $state.SessionsKnown=$true
+            $state.SessionStatus=if ($state.Sessions.Count) { 'Signed-in users found.' } else { 'No signed-in users.' }
+        } catch { $state.SessionStatus="Unable to query sessions: $($_.Exception.GetBaseException().Message)" }
+        if (!$request) {
+            try {
+                $pending=(New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
+                $state.RebootStatus=if ($pending) { 'Windows Update reports a restart pending (not attributed to a KB).' }
+                    else { 'Windows Update does not report a restart pending.' }
+            } catch { $state.RebootStatus="Unable to query restart state: $($_.Exception.GetBaseException().Message)" }
+        } else {
+            if (!$state.SessionsKnown -and !$unknownApproved) { throw 'Sessions could not be read any more. Review the restart again.' }
+            $new=@($state.Sessions | Where-Object { $_ -notin $approvedSessions })
+            if ($new.Count) { throw "Signed-in users changed after the preview: $($new -join '; '). Review the restart again." }
+        }
+        $state.CheckedUtc=[datetime]::UtcNow.ToString('o')
+        if ($request) {
+            # The delay warns users and lets the endpoint confirm the request before the connection closes.
+            $ErrorActionPreference='Continue'
+            $output=& shutdown.exe /r /t 30 /d p:2:17 /c 'Restart requested by WSUS Manager to finish installing updates.' 2>&1
+            if ($LASTEXITCODE) { throw "Windows refused the restart with code $LASTEXITCODE. $output" }
+            $state.Requested=$true
+        }
+        [pscustomobject]$state
+    }
+    # The endpoint reports both times from its own clock. A boot before the request, including clock drift, proves nothing.
+    function RestartVerified($r,$bootUtc) {
+        $boot=CaseTime $bootUtc
+        $boot -gt (CaseTime $r.BootUtc) -and $boot -gt (CaseTime $r.RequestedUtc)
+    }
+    function RestartTarget($mode,$r) {
+        $request=$mode -eq 'Restart devices'
+        $result=[pscustomobject]@{Id=[string]$r.Id; Name=$r.Name; KB=$r.KB; Status='Error'; Message=''; Sessions=@(); SessionsKnown=$false
+            SessionStatus=''; RebootStatus=''; BootUtc=$r.BootUtc; CheckedUtc=''; RequestedUtc=$r.RequestedUtc}
+        $session=$null; $sent=$false
+        try {
+            if ($mode -eq 'Restart preview' -and !$result.KB -and $job.Options.UpdateId) {
+                $result.KB=@((Latest $job.Options.UpdateId).KnowledgebaseArticles | Where-Object { $_ }) -join ', '
+            }
+            if ($mode -ne 'Restart check') {
+                $c=$ws.GetComputerTarget([string]$r.Id)
+                if (!$c -or $c.FullDomainName -ne $r.Name -or !(ResolveClientAddress $c).OK) {
+                    throw 'WSUS and DNS could not verify the selected computer.'
+                }
+            }
+            if ($request) {
+                Log 'Restart' 'Started' @{Computer=$r.Name; ClientId=$r.Id; KB=$r.KB; Sessions=$r.Sessions
+                    SessionsKnown=$r.SessionsKnown; BootUtc=$r.BootUtc}
+            }
+            $session=New-PSSession -ComputerName $r.Name -Authentication Kerberos -ErrorAction Stop `
+                -SessionOption (New-PSSessionOption -OpenTimeout 10000 -OperationTimeout 30000)
+            $arguments=@([string]$r.Id,${function:ReadUserSessions}.ToString(),$request,@($r.Sessions),(!$r.SessionsKnown))
+            $sent=$request
+            $state=Invoke-Command -Session $session -ScriptBlock ${function:RestartEndpoint} -ArgumentList $arguments -ErrorAction Stop
+            if (!$state -or ($request -and !$state.Requested)) { throw 'The endpoint returned no result.' }
+            if ($mode -eq 'Restart check') {
+                if (RestartVerified $r $state.BootUtc) {
+                    $result.Status='Restart verified'; $result.Message="Started again at $($state.BootUtc)."
+                } else { $result.Status='Restart unconfirmed'; $result.Message='The device has not started again since the request.' }
+            } else {
+                foreach ($field in 'Sessions','SessionsKnown','SessionStatus','RebootStatus','BootUtc','CheckedUtc') { $result.$field=$state.$field }
+                if ($request) {
+                    $result.RequestedUtc=$state.CheckedUtc; $result.Status='Restart requested'
+                    $result.Message='The device restarts within about 30 seconds. Use Check restarts to verify it.'
+                } else { $result.Status='Ready' }
+            }
+        } catch {
+            $result.Message=$_.Exception.GetBaseException().Message
+            # Only an error raised on the endpoint proves that no restart was accepted.
+            $refused=$_.Exception -is [Management.Automation.RemoteException]
+            if ($mode -eq 'Restart preview') { $result.Status='Blocked' }
+            elseif ($mode -eq 'Restart check') { $result.Status='Restart unconfirmed' }
+            elseif ($sent -and !$refused) {
+                $result.Status='Restart unconfirmed'; $result.RequestedUtc=$r.CheckedUtc
+            }
+        } finally { if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue } }
+        if ($mode -ne 'Restart preview') {
+            try { Log 'Restart' $result.Status @{Computer=$r.Name; ClientId=$r.Id; KB=$r.KB; Message=$result.Message; BootUtc=$result.BootUtc} }
+            catch { $result.Message+=" | The outcome could not be audited: $($_.Exception.GetBaseException().Message)" }
+        }
+        $result
+    }
+    if ($job.Mode -in @('Restart preview','Restart devices','Restart check')) {
+        $processed=0
+        foreach ($r in $job.Rows) {
+            $processed++
+            Write-Progress -Activity $job.Mode -Status "$processed of $($job.Rows.Count) - $($r.Name)"
+            RestartTarget $job.Mode $r
+        }
+        return
     }
     if ($job.Mode -eq 'Deployment diagnostics') {
         $updateId=([guid]$job.Options.UpdateId).ToString()
@@ -731,7 +836,7 @@ namespace WsusManager {
                 if (!$c -or !(ResolveClientAddress $c).OK) { throw 'WSUS and DNS could not verify the selected computer.' }
                 $remote=@{ComputerName=$c.FullDomainName; Authentication='Kerberos'; SessionOption=$sessionOptions
                     ScriptBlock=${function:ReadDeploymentDiagnostics}
-                    ArgumentList=@($since,'','', $null); ErrorAction='Stop'}
+                    ArgumentList=@($since,'','',$null,${function:ReadUserSessions}.ToString()); ErrorAction='Stop'}
                 $remote.ArgumentList[1]=[string]$c.Id
                 $remote.ArgumentList[2]=$updateId
                 $remote.ArgumentList[3]=$kbNumbers
@@ -2597,7 +2702,7 @@ function AddWorkerCommand($ps,$request) {
 }
 function StartWork($mode,$rows=@(),$fingerprint='',$options=@{}) {
     if ($script:active) { return }
-    $cancellable=$mode -in @('Groups','Updates','Clients','Audit log','Reporting status','Deployment scope','Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics','Scan sources')
+    $cancellable=$mode -in @('Groups','Updates','Clients','Audit log','Reporting status','Deployment scope','Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics','Scan sources','Restart preview','Restart check')
     if ($cancellable -and $retiringWork.Count -ge 2) {
         $hint.Text='Two canceled requests are still finishing. Try again once one finishes.'
         return
@@ -2605,7 +2710,7 @@ function StartWork($mode,$rows=@(),$fingerprint='',$options=@{}) {
     if ($script:dirty -and $mode -in @('Updates','Approval','Deployment scope')) { Notice 'Save your exclusion changes first.'; return }
     $ids = @($groupBox.CheckedItems | ForEach-Object { $_.Id })
     if ($mode -in @('Updates','Clients','Approval','Remove','Remote scan','Deployment scope','ReAdd check','ReAdd preview') -and !$ids.Count) { Notice 'Select at least one group on the left.'; return }
-    if ($mode -in @('Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics') -and !$rows.Count) { return }
+    if ($mode -in @('Online check','ReAdd check','ReAdd preview','Windows Update events','Deployment diagnostics','Restart preview','Restart devices','Restart check') -and !$rows.Count) { return }
     $request = @{Mode=$mode; Groups=$ids; Rows=$rows; Days=[int]$days.Value; Connect=$connect
         Folder=$folder; Directory=$LogDirectory; ClientUrl=[string]$ClientWsusUrl
         From=$from.Value.Date; Until=$until.Value.Date.AddDays(1); UserFilter=$userText.Text; Query=$queryText.Text
@@ -2632,7 +2737,7 @@ $timer.Add_Tick({
     if (!$work) { return }
     if (!$work.Async.IsCompleted) {
         if ($work.Mode -eq 'Online check') { ReceiveOnlineResults $work }
-        if ($work.Mode -in @('Updates','Windows Update events','Deployment diagnostics')) {
+        if ($work.Mode -in @('Updates','Windows Update events','Deployment diagnostics','Restart preview','Restart devices','Restart check')) {
             $progress=$work.PS.Streams.Progress
             if ($progress.Count) { $hint.Text="$($work.Mode): $($progress[$progress.Count-1].StatusDescription)" }
         }
@@ -2660,6 +2765,18 @@ $timer.Add_Tick({
                 ShowEventResults $result $work.Request.Options.Hours
             }
             'Deployment diagnostics' { ShowDeploymentDiagnostics $result }
+            'Restart preview' {
+                if (ConfirmRestart $result) { $next='Restart devices'; $nextRows=@($result | Where-Object Status -eq 'Ready') }
+            }
+            { $_ -in @('Restart devices','Restart check') } {
+                foreach ($r in $result) {
+                    if ($r.Status -eq 'Restart verified') { $restartRequests.Remove($r.Id) }
+                    elseif ($r.Status -in @('Restart requested','Restart unconfirmed')) { $restartRequests[$r.Id]=$r }
+                }
+                UpdateReportControls
+                $lines=@($result | ForEach-Object { "$($_.Name) | $($_.Status) | $($_.Message)" }) + @('',"Log: $fileLog")
+                [void](Preview $work.Mode $lines $null)
+            }
             'Scan sources' {
                 $lines=@(foreach ($r in $result) { "$($r.Name) | $($r.Status)"; $r.Details; '' })
                 [void](Preview 'Configured update sources' $lines $null)
@@ -2761,7 +2878,7 @@ $timer.Add_Tick({
         }
         if ($work.Request.AuditState.Error) { $hint.Text+=' | Central log unavailable. Used the local log.' }
     } catch {
-        if ($work.Mode -notin @('Reporting status','Audit log','Deployment scope','Online check','ReAdd check','ReAdd preview','Log location','Save exclusions','Windows Update events','Deployment diagnostics','Scan sources')) {
+        if ($work.Mode -notin @('Reporting status','Audit log','Deployment scope','Online check','ReAdd check','ReAdd preview','Log location','Save exclusions','Windows Update events','Deployment diagnostics','Scan sources','Restart preview','Restart devices','Restart check')) {
             Clear-UpdateList; ClearClientTable
         }
         $message = ErrorText $_.Exception
@@ -2868,6 +2985,7 @@ $script:reportSource=''
 $script:reportSelectionKey=''
 $reportChecked=@{}
 $reportTargets=@{}
+$restartRequests=@{}
 function ReportComputerView {
     $script:reportQuery.Kind -in @('Computer search','Computers with errors','Computers needing updates','Approved outstanding','Computer list','Deadlines','Overdue deadlines','Deadlines next 7 days','Restart pending')
 }
@@ -2905,6 +3023,56 @@ function ReportDeploymentRequest {
     if ($reportTable.Pending -or $reportTable.Delay.Enabled -or !$script:reportData) { return }
     $selected=if ($reportList.SelectedItems.Count) { $reportList.SelectedItems[0].Tag }
     GetDeploymentDiagnosticRequest $script:reportQuery $selected @(GetReportComputerTargets)
+}
+function RestartView($query) {
+    $query.Kind -eq 'Restart pending' -or ($query.Kind -eq 'Computer list' -and $query.Filter -eq 'InstalledPendingReboot')
+}
+function GetRestartTargets($query,$entries,$checkedTargets) {
+    foreach ($target in $checkedTargets) {
+        $kb=if ($query.Kind -eq 'Restart pending') {
+            @($entries | Where-Object { $_.Id -eq $target.Id } | ForEach-Object { $_.Cells[1] } | Where-Object { $_ } | Sort-Object -Unique) -join ', '
+        }
+        [pscustomobject]@{Id=$target.Id; Name=$target.Name; KB=[string]$kb}
+    }
+}
+function RestartNeedsAcknowledgement($plans) {
+    [bool]@($plans | Where-Object { $_.Status -eq 'Ready' -and (!$_.SessionsKnown -or $_.Sessions.Count) }).Count
+}
+function RestartPreviewLines($plans) {
+    foreach ($plan in $plans) {
+        "$($plan.Name) | KB $(if ($plan.KB) { $plan.KB } else { 'unknown' })"
+        if ($plan.Status -ne 'Ready') { "    Will not be restarted: $($plan.Message)"; ''; continue }
+        "    $($plan.SessionStatus)"
+        foreach ($session in $plan.Sessions) { "    $session" }
+        if ($plan.RebootStatus) { "    $($plan.RebootStatus)" }
+        ''
+    }
+}
+function ConfirmRestart($plans) {
+    $ready=@($plans | Where-Object Status -eq 'Ready')
+    if (!$ready.Count) { [void](Preview 'Restart selected devices' @(RestartPreviewLines $plans) $null); return $false }
+    $dialog=[Windows.Forms.Form]::new()
+    $dialog.Icon=$appIcon; $dialog.Text='Restart selected devices'; $dialog.StartPosition='CenterParent'
+    $dialog.Size=[Drawing.Size]::new(880,520); $dialog.Font=$form.Font
+    $detail=[Windows.Forms.TextBox]::new()
+    $detail.Multiline=$true; $detail.ReadOnly=$true; $detail.ScrollBars='Both'; $detail.WordWrap=$false; $detail.Dock='Fill'
+    $detail.Lines=[string[]](@("Devices to restart: $($ready.Count) of $(@($plans).Count) selected.",
+        'Applications are closed after 30 seconds. Unsaved work is lost.','') + @(RestartPreviewLines $plans))
+    $dialog.Controls.Add($detail)
+    $footer=Bar $dialog; $footer.Dock='Bottom'
+    $cancel=Button $footer 'Cancel' { $dialog.DialogResult='Cancel' } -PassThru
+    $restart=Button $footer 'Restart now' { $dialog.DialogResult='OK' } -PassThru
+    if (RestartNeedsAcknowledgement $plans) {
+        $restart.Enabled=$false
+        $acknowledge=[Windows.Forms.CheckBox]::new()
+        $acknowledge.AutoSize=$true; $acknowledge.Margin=$supersededFilter.Margin
+        $acknowledge.Text='Restart although users are signed in or their status is unknown'
+        $acknowledge.Add_CheckedChanged({ $restart.Enabled=$acknowledge.Checked })
+        $footer.Controls.Add($acknowledge)
+    }
+    $dialog.CancelButton=$cancel; $dialog.AcceptButton=$cancel
+    $dialog.Add_Shown({ [void]$cancel.Focus() })
+    try { $dialog.ShowDialog($form) -eq 'OK' } finally { $dialog.Dispose() }
 }
 function ShowDeploymentDiagnostics($results) {
     $lines=@(foreach ($r in $results) {
@@ -2989,6 +3157,9 @@ function UpdateReportControls {
     $reportOnlineButton.Enabled=$hasTarget; $reportEventsButton.Enabled=$hasTarget
     $reportDiagnosticsButton.Visible=$script:reportQuery.Kind -in @('PC','Computer list')
     $reportDiagnosticsButton.Enabled=$reportDiagnosticsButton.Visible -and [bool](ReportDeploymentRequest)
+    $reportRestartButton.Visible=RestartView $script:reportQuery
+    $reportRestartButton.Enabled=$reportRestartButton.Visible -and $selectedCount -gt 0
+    $reportRestartCheckButton.Visible=$restartRequests.Count -gt 0
     $reportOnlineStatus.Visible=$script:reportQuery.Kind -eq 'PC'
     if ($reportOnlineStatus.Visible) {
         $info=OnlineFor $script:reportQuery.Id $script:reportQuery.Label; $label=OnlineLabel $info
@@ -3262,6 +3433,14 @@ $reportDiagnosticsButton=Button $reportFooter 'Diagnose deployment ...' {
     if ($diagnosticRequest.Targets.Count -gt 25) { Notice 'Select at most 25 computers per diagnostic run.'; return }
     StartWork 'Deployment diagnostics' $diagnosticRequest.Targets '' @{UpdateId=$diagnosticRequest.UpdateId}
 } -PassThru
+$reportRestartButton=Button $reportFooter 'Restart selected devices ...' {
+    if ($reportTable.Delay.Enabled -or $reportTable.Pending -or !(RestartView $script:reportQuery)) { return }
+    $entries=$indexes[$script:reportSelectionKey].Snapshot.Entries
+    $targets=@(GetRestartTargets $script:reportQuery $entries @($reportChecked.Values))
+    if ($targets.Count -gt 25) { Notice 'Select at most 25 computers per restart.'; return }
+    StartWork 'Restart preview' $targets '' @{UpdateId=$script:reportQuery.Id}
+} -PassThru
+$reportRestartCheckButton=Button $reportFooter 'Check restarts' { StartWork 'Restart check' @($restartRequests.Values) } -PassThru
 $reportSelectAll=[Windows.Forms.CheckBox]::new()
 $reportSelectAll.Text='Select all computers'; $reportSelectAll.AutoSize=$true; $reportSelectAll.Margin=$supersededFilter.Margin
 $reportFooter.Controls.Add($reportSelectAll)

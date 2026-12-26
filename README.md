@@ -98,6 +98,17 @@ Das Dashboard zeigt Detailergebnisse auf Seiten mit bis zu 100 Zeilen. Beim Blä
 
 Pro PC zeigt die Diagnose den WSUS-Status für das Update und die letzte Meldung, Windows-Update-Warnungen und -Fehler der letzten 48 Stunden, Sitzungen und den vom Windows Update Agent gemeldeten Neustartstatus. Ereignisse mit passender KB oder Update-ID werden getrennt ausgewiesen. Der lokale Neustartstatus wird keinem bestimmten KB zugeordnet. Es werden höchstens 25 ausgewählte PCs pro Durchlauf geprüft und bis zu 100 Ereignisse je PC angezeigt. Die Diagnose ändert keine Freigaben oder Sitzungen und startet keine Geräte neu.
 
+### Ausgewählte PCs neu starten
+
+Öffne im **Dashboard** über **View deadlines** die Ansicht **Restart pending** oder in einem Update die Spalte **Restart pending**. Markiere die gewünschten PCs und klicke **Restart selected devices ...**. Anfangs ist kein PC markiert.
+
+Vor jedem Neustart prüft der Manager Geräteidentität und Sitzungen neu. Die Vorschau nennt pro PC die KBs und die angemeldeten Benutzer, auch getrennte Sitzungen. Sind Benutzer angemeldet oder ist ihr Status unklar, musst du das ausdrücklich bestätigen. Meldet sich nach der Vorschau jemand an, wird dieser PC nicht neu gestartet. **Cancel** sendet keinen Befehl. Nicht erreichbare oder nicht eindeutig bestätigte PCs bleiben ausgenommen.
+
+> [!WARNING]
+> Nach der Bestätigung schließt Windows auf den PCs innerhalb von etwa 30 Sekunden alle Anwendungen. Nicht gespeicherte Arbeit geht verloren.
+
+**Restart requested** bedeutet, dass der PC den Befehl angenommen hat. Klicke nach einigen Minuten auf **Check restarts**. Erst eine Startzeit nach der Anforderung ergibt **Restart verified**. Bis dahin oder nach einer abgebrochenen Verbindung bleibt der Neustart **Restart unconfirmed**. Die offenen Prüfungen gelten, bis du den Manager schließt. Anforderung und Ergebnis stehen im Audit-Protokoll. Pro Durchlauf sind höchstens 25 PCs möglich, das Konto braucht dort Administratorrechte.
+
 ### Erreichbarkeit auf Abruf
 
 Markiere die gewünschten PCs und klicke auf **Check online**. Das Ergebnis erscheint direkt in der Computerliste. Ein Klick auf den Statuspunkt öffnet die Details mit Prüfzeit, WSUS-IP, aufgelösten DNS-Adressen und Ping-Ergebnissen.

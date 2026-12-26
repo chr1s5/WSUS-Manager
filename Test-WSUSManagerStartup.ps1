@@ -2,7 +2,7 @@
 # Starts the real console in Windows PowerShell 5.1 and records what an operator would see.
 [CmdletBinding()]
 param(
-    [ValidateSet('module','wsus','launch')][string]$Scenario='module',
+    [ValidateSet('module','wsus','launch','restart')][string]$Scenario='module',
     [int]$Seconds=20
 )
 $ErrorActionPreference='Stop'
@@ -10,7 +10,7 @@ $scriptPath=Join-Path $PSScriptRoot 'WSUS-Manager.ps1'
 $desktop=Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
 
 $probe=@'
-param($Target,$Seconds,$Culture,$ArgsJson)
+param($Target,[double]$Seconds,$Culture,$ArgsJson)
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 if ($Culture) {
     [Threading.Thread]::CurrentThread.CurrentCulture=$Culture
@@ -62,7 +62,6 @@ $probeTimer.Add_Tick({
         foreach ($m in [Probe]::CloseMessageBoxes()) { Write-Host "PROBE MESSAGEBOX $m" }
         $forms=@([Windows.Forms.Application]::OpenForms)
         $age=([datetime]::UtcNow-$probeStart).TotalSeconds
-        if ($age -gt $Seconds*0.55) { Write-Host ("PROBE TICK {0:N2} step={1} forms={2}" -f $age,$probeSteps.Tab,$forms.Count) }
         foreach ($f in $forms) {
             foreach ($t in (ProbeTexts $f)) { if (!$probeSeen.ContainsKey($t)) { $probeSeen[$t]=1; Write-Host ("PROBE {0:N1}s {1}" -f $age,$t) } }
             if ($f.GetType().Name -like '*ThreadException*') { Write-Host "PROBE EXCEPTIONDIALOG"; $f.Close() }
@@ -123,6 +122,58 @@ switch ($Scenario) {
         Run 'Real WSUS, second start' 'de-DE'
         Run 'Real WSUS, explicit server' 'de-DE' @{Server=$env:COMPUTERNAME}
         Get-ChildItem $cache -Recurse -File | ForEach-Object { "--- $($_.FullName)"; Get-Content -LiteralPath $_.FullName -TotalCount 12 }
+    }
+    'restart' {
+        $t=$null;$e=$null
+        $ast=[Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$t,[ref]$e)
+        foreach ($n in 'ReadUserSessions','RestartEndpoint','CaseTime','RestartVerified','Bar','Button','Preview','RestartNeedsAcknowledgement','RestartPreviewLines','ConfirmRestart') {
+            . ([scriptblock]::Create($ast.Find({param($i) $i -is [Management.Automation.Language.FunctionDefinitionAst] -and $i.Name -eq $n},$true).Extent.Text))
+        }
+        Enable-PSRemoting -Force -SkipNetworkProfileCheck | Out-Null
+        $key='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
+        New-ItemProperty $key -Name SusClientId -Value 'runner-client' -Force | Out-Null
+        $session=New-PSSession -ComputerName localhost
+        $reader=${function:ReadUserSessions}.ToString()
+        function Ask($request,$approved,$unknown,$id='runner-client') {
+            try { Invoke-Command -Session $session -ScriptBlock ${function:RestartEndpoint} -ArgumentList @($id,$reader,$request,@($approved),$unknown) -ErrorAction Stop }
+            catch { "THROWN $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+        }
+        Write-Host '--- preview'; $p=Ask $false @() $false; $p | ConvertTo-Json | Write-Host
+        Write-Host '--- wrong client'; Ask $true @() $false 'other' | Out-String | Write-Host
+        Write-Host '--- unseen user'; Ask $true @('nobody') $false | Out-String | Write-Host
+        Write-Host '--- request'; $r=Ask $true @($p.Sessions) (!$p.SessionsKnown); & shutdown.exe /a; Write-Host "abort exit=$LASTEXITCODE"
+        $r | ConvertTo-Json | Write-Host
+        Write-Host "verified without reboot: $(RestartVerified @{BootUtc=$p.BootUtc;RequestedUtc=$r.CheckedUtc} (Ask $false @() $false).BootUtc)"
+        Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+        $form=[Windows.Forms.Form]::new(); $form.Font=[Drawing.Font]::new('Segoe UI',9.5); $form.Show()
+        $highContrast=$false; $palette=@{Surface=[Drawing.Color]::FromArgb(240,245,250);Accent=[Drawing.Color]::Navy}
+        $appIcon=[Drawing.SystemIcons]::Application; $supersededFilter=@{Margin=[Windows.Forms.Padding]::new(7,7,4,5)}
+        $plans=@([pscustomobject]@{Name='pc-01.example.org';KB='5061234';Status='Ready';Sessions=@();SessionsKnown=$true;SessionStatus='No signed-in users.';RebootStatus='Windows Update reports a restart pending (not attributed to a KB).'}
+            [pscustomobject]@{Name='pc-02.example.org';KB='5061234, 5062000';Status='Ready';Sessions=@('anna | Session 2 (RDP-Tcp#1) | Active','bernd | Session 3 () | Disconnected');SessionsKnown=$true;SessionStatus='Signed-in users found.';RebootStatus=''}
+            [pscustomobject]@{Name='pc-03.example.org';KB='';Status='Blocked';Message='WinRM cannot complete the operation.';Sessions=@();SessionsKnown=$false})
+        foreach ($case in 'cancel','accept','idle') {
+            $steps=@{N=0;Case=$case}
+            $timer=[Windows.Forms.Timer]::new(); $timer.Interval=400
+            $timer.Add_Tick({
+                $d=@([Windows.Forms.Application]::OpenForms) | Where-Object Text -eq 'Restart selected devices'
+                if (!$d) { return }
+                $steps.N++
+                $c=@($d.Controls | ForEach-Object { $_.Controls })
+                $go=$c | Where-Object Text -eq 'Restart now'; $box=$c | Where-Object { $_ -is [Windows.Forms.CheckBox] }
+                if ($steps.N -eq 1) {
+                    Write-Host "$($steps.Case): enabled=$($go.Enabled) ack=$([bool]$box) focus=$($d.ActiveControl.Text)"
+                    if ($steps.Case -eq 'cancel') {
+                        $b=[Drawing.Bitmap]::new($d.Width,$d.Height); $d.DrawToBitmap($b,[Drawing.Rectangle]::new(0,0,$d.Width,$d.Height))
+                        $m=[IO.MemoryStream]::new(); $b.Save($m,[Drawing.Imaging.ImageFormat]::Png); Write-Host "PNG:$([Convert]::ToBase64String($m.ToArray()))"
+                    }
+                } elseif ($steps.N -eq 2) {
+                    if ($box) { $box.Checked=$true; Write-Host "$($steps.Case): after ack enabled=$($go.Enabled)" }
+                    if ($steps.Case -eq 'cancel') { ($c | Where-Object Text -eq 'Cancel').PerformClick() } else { $go.PerformClick() }
+                }
+            })
+            $timer.Start(); $answer=ConfirmRestart $(if ($case -eq 'idle') { @($plans[0]) } else { $plans }); $timer.Dispose()
+            Write-Host "$case -> $answer"
+        }
     }
     'launch' {
         $zone=Join-Path $env:TEMP 'zone'; New-Item $zone -ItemType Directory -Force | Out-Null

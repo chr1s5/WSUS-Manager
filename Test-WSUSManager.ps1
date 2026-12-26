@@ -524,6 +524,8 @@ function ScriptAssignment($variable) {
 
 & {
     . (Definition 'ReadDeploymentDiagnostics')
+    . (Definition 'ReadUserSessions')
+    $reader=${function:ReadUserSessions}.ToString()
     Add-Type -TypeDefinition @'
 namespace WsusManager {
     public static class DeploymentSessions {
@@ -564,7 +566,7 @@ namespace WsusManager {
     }
     $since=[datetime]::UtcNow.AddHours(-48)
     [WsusManager.DeploymentSessions]::Users=@('user | Session 2 (RDP) | Disconnected')
-    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @('500001')
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @('500001') $reader
     Assert-Equal $out.Events.Count 100 'At most 100 events per endpoint are shown'
     Assert-Equal ($out.EventStatus -like '*most recent*') $true 'The UI must disclose truncated event results'
     Assert-Equal $out.Events[0].Related $true 'A structured GUID links an event'
@@ -577,21 +579,21 @@ namespace WsusManager {
 
     $fixture.Mode='Empty'; $fixture.Reboot=$false
     [WsusManager.DeploymentSessions]::Users=@()
-    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @()
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @() $reader
     Assert-Equal $out.EventStatus 'The event log is empty.' 'An empty channel is distinct from unmatched warnings'
     Assert-Equal $out.SessionStatus 'No signed-in users.' 'A successful empty session query must be explicit'
     Assert-Equal ($out.RebootStatus -like '*does not report*') $true 'No restart must be distinct from an unavailable query'
 
     $fixture.Mode='Information'
-    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @()
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @() $reader
     Assert-Equal $out.EventStatus 'No warning, error or critical events in the window.' 'An informational-only log is not empty'
 
     $fixture.Mode='Denied'; [WsusManager.DeploymentSessions]::Denied=$true
-    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @()
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @() $reader
     Assert-Equal ($out.EventStatus -like 'Unable to read events:*') $true 'Log access failure must not be presented as an empty log'
     Assert-Equal ($out.SessionStatus -like 'Unable to query sessions:*') $true 'Session access failure must not imply no users'
     $calls=$fixture.Calls; $rejected=$false
-    try { ReadDeploymentDiagnostics $since 'wrong-client' $updateId @() } catch { $rejected=$true }
+    try { ReadDeploymentDiagnostics $since 'wrong-client' $updateId @() $reader } catch { $rejected=$true }
     Assert-Equal $rejected $true 'The endpoint must verify the selected WSUS client identity'
     Assert-Equal $fixture.Calls $calls 'An identity mismatch must not read the log'
 }
@@ -630,6 +632,7 @@ namespace WsusManager {
     function New-Object($type) { @{} }
     function New-PSSessionOption($OpenTimeout,$OperationTimeout) { @{} }
     function ReadDeploymentDiagnostics {}
+    function ReadUserSessions { 'reader' }
     function Invoke-Command {
         [CmdletBinding()]
         param($ComputerName,$Authentication,$SessionOption,$ScriptBlock,$ArgumentList)
@@ -640,6 +643,7 @@ namespace WsusManager {
         Assert-Equal $ArgumentList[1] 'selected' 'The expected client ID must travel with the request'
         Assert-Equal $ArgumentList[2] $updateId 'The chosen update ID must travel with the request'
         Assert-Equal ($ArgumentList[3] -join ',') '500001,500002' 'The complete KB array must travel as one argument'
+        Assert-Equal $ArgumentList[4].Contains('reader') $true 'The session reader must travel with the request'
         [pscustomobject]@{CheckedUtc='time';EventStatus='OK'}
     }
     $job=@{Mode='Deployment diagnostics';Options=@{UpdateId=$updateId}; Rows=@(
@@ -690,6 +694,152 @@ namespace WsusManager {
     $connect=@{Name='wsus.example';PortNumber=8531}
     Assert-Equal ((ErrorText ([WsusInvalidServerException]::new())) -like '*wsus.example:8531*') $true 'A wrong server must be named with its port'
     Assert-Equal (ErrorText ([Exception]::new('outer',[Exception]::new('inner')))) 'inner' 'Other failures must keep their original message'
+}
+
+& {
+    . (Definition 'ReadUserSessions')
+    . (Definition 'RestartEndpoint')
+    $reader='if ($fixture.Denied) { throw "Sessions denied" }; $fixture.Users'
+    $boot=[datetime]::UtcNow.AddDays(-3)
+    $fixture=@{Client='{client-a}';Users=@();Denied=$false;Exit=0;Calls=[Collections.Generic.List[string]]::new()}
+    function Get-ItemProperty($path) { @{SusClientId=$fixture.Client} }
+    function Get-CimInstance($ClassName) { @{LastBootUpTime=$boot.ToLocalTime()} }
+    function New-Object($ComObject) { @{RebootRequired=$true} }
+    function shutdown.exe { $fixture.Calls.Add($args -join ' '); $global:LASTEXITCODE=$fixture.Exit; if ($fixture.Exit) { 'refused' } }
+    function Rejected($action) { try { [void](& $action); '' } catch { $_.Exception.Message } }
+
+    $fixture.Users=@('anna | Session 2 (RDP) | Disconnected')
+    $state=RestartEndpoint 'client-a' $reader $false
+    Assert-Equal $fixture.Calls.Count 0 'The preview must never send a restart'
+    Assert-Equal $state.Requested $false 'The preview must not claim a restart request'
+    Assert-Equal $state.Sessions[0] 'anna | Session 2 (RDP) | Disconnected' 'The preview must list disconnected users'
+    Assert-Equal ([datetimeoffset]::Parse($state.BootUtc).UtcDateTime -eq $boot) $true 'The preview must record the boot time before the restart'
+    Assert-Equal ($state.RebootStatus -like '*not attributed*') $true 'A system-wide pending restart must not be attributed to a KB'
+
+    $text=Rejected { RestartEndpoint 'other-client' $reader $true @() $false }
+    Assert-Equal ($text -like '*client ID*') $true 'A different endpoint must be rejected'
+    $text=Rejected { RestartEndpoint 'client-a' $reader $true @() $false }
+    Assert-Equal ($text -like '*anna*') $true 'A user who was not in the preview must block the restart'
+    $fixture.Denied=$true
+    $text=Rejected { RestartEndpoint 'client-a' $reader $true @() $false }
+    Assert-Equal ($text -like '*could not be read*') $true 'Sessions that became unreadable must block the restart'
+    Assert-Equal $fixture.Calls.Count 0 'A rejected request must not send a restart'
+    Assert-Equal (RestartEndpoint 'client-a' $reader $true @() $true).Requested $true 'An acknowledged unknown session state may proceed'
+    $fixture.Denied=$false
+    Assert-Equal (RestartEndpoint 'client-a' $reader $true $fixture.Users $false).Requested $true 'Users confirmed in the preview may proceed'
+    Assert-Equal $fixture.Calls.Count 2 'Each accepted request must send exactly one restart'
+    Assert-Equal ($fixture.Calls[0] -like '/r /t 30 *') $true 'The device must restart rather than shut down, with notice for its users'
+    $fixture.Exit=5
+    $text=Rejected { RestartEndpoint 'client-a' $reader $true $fixture.Users $false }
+    Assert-Equal ($text -like '*code 5*refused*') $true 'A refused restart must not be reported as requested'
+    $global:LASTEXITCODE=0
+}
+
+& {
+    . (Definition 'CaseTime')
+    . (Definition 'RestartTarget')
+    . (Definition 'RestartVerified')
+    $boot=[datetime]::UtcNow.AddDays(-2)
+    $asked=[datetime]::UtcNow.AddMinutes(-5)
+    $row=@{BootUtc=$boot.ToString('o');RequestedUtc=$asked.ToString('o')}
+    Assert-Equal (RestartVerified $row $boot.ToString('o')) $false 'An unchanged boot time must stay unconfirmed'
+    Assert-Equal (RestartVerified $row $boot.AddSeconds(4).ToString('o')) $false 'Clock drift in the reported boot time must not verify a restart'
+    Assert-Equal (RestartVerified $row $asked.AddMinutes(1).ToString('o')) $true 'A boot after the request verifies the restart'
+
+    $audit=[Collections.Generic.List[string]]::new()
+    $contacted=[Collections.Generic.List[string]]::new()
+    $behavior=@{}
+    $ws=[pscustomobject]@{}
+    $ws | Add-Member ScriptMethod GetComputerTarget { param($id) @{Id=$id;FullDomainName="$id.example"} }
+    function ResolveClientAddress($c) { @{OK=($c.Id -ne 'mismatch')} }
+    function Latest($id) { @{KnowledgebaseArticles=@('500001')} }
+    function New-PSSessionOption($OpenTimeout,$OperationTimeout) { @{} }
+    function New-PSSession {
+        [CmdletBinding()]
+        param($ComputerName,$Authentication,$SessionOption)
+        Assert-Equal $Authentication 'Kerberos' 'A restart must use Kerberos'
+        if ($ComputerName -like 'offline.*') { throw [Management.Automation.Remoting.PSRemotingTransportException]::new('No WinRM connection') }
+        $ComputerName
+    }
+    function Remove-PSSession { }
+    function Invoke-Command {
+        [CmdletBinding()]
+        param($Session,$ScriptBlock,$ArgumentList)
+        if ($ArgumentList[2]) { $contacted.Add($Session) }
+        if ($Session -like 'dropped.*') { throw [Management.Automation.Remoting.PSRemotingTransportException]::new('Connection lost') }
+        if ($Session -like 'changed.*') { throw [Management.Automation.RemoteException]::new('Signed-in users changed after the preview') }
+        if ($Session -like 'timeout.*') { throw [TimeoutException]::new('The operation timed out') }
+        [pscustomobject]@{BootUtc=$behavior.Boot;CheckedUtc=$asked.ToString('o');Sessions=@();SessionsKnown=$true
+            SessionStatus='No signed-in users.';RebootStatus='';Requested=[bool]$ArgumentList[2]}
+    }
+    function Log($action,$status,$details) {
+        if ($details.Computer -like 'noaudit.*') { throw 'Audit unavailable' }
+        $audit.Add("$($details.Computer)=$status")
+    }
+    function RestartEndpoint {}
+    function ReadUserSessions {}
+    $behavior.Boot=$boot.ToString('o')
+    $job=@{Options=@{UpdateId='u'}}
+    $plans=@{}
+    foreach ($id in 'good','offline','mismatch') { $plans[$id]=RestartTarget 'Restart preview' @{Id=$id;Name="$id.example";KB=''} }
+    Assert-Equal $plans.good.Status 'Ready' 'A checked device may be offered for restart'
+    Assert-Equal $plans.good.KB '500001' 'The preview must name the KB of the selected update'
+    Assert-Equal $plans.offline.Status 'Blocked' 'An unreachable device must not be offered for restart'
+    Assert-Equal $plans.mismatch.Status 'Blocked' 'An unverified address must not be offered for restart'
+    Assert-Equal $contacted.Count 0 'Building the preview must not send a restart'
+    Assert-Equal $audit.Count 0 'A canceled preview must not look like a restart in the audit log'
+
+    $results=@{}
+    foreach ($id in 'good','offline','mismatch','dropped','changed','noaudit','timeout') {
+        $results[$id]=RestartTarget 'Restart devices' @{Id=$id;Name="$id.example";KB='500001';BootUtc=$boot.ToString('o')
+            CheckedUtc=$asked.ToString('o');Sessions=@();SessionsKnown=$true}
+    }
+    Assert-Equal $results.good.Status 'Restart requested' 'A sent request must not be reported as a completed restart'
+    Assert-Equal $results.dropped.Status 'Restart unconfirmed' 'A lost connection must leave the outcome unconfirmed'
+    Assert-Equal $results.timeout.Status 'Restart unconfirmed' 'A timeout after sending must leave the outcome unconfirmed'
+    foreach ($id in 'offline','mismatch','changed','noaudit') { Assert-Equal $results[$id].Status 'Error' "No restart may be claimed for $id" }
+    Assert-Equal ($contacted -join ',') 'good.example,dropped.example,changed.example,timeout.example' 'Only audited and verified devices may be contacted for a restart'
+    Assert-Equal ($audit -contains 'good.example=Started') $true 'The request must be audited before it is sent'
+    Assert-Equal ($audit -contains 'good.example=Restart requested') $true 'The outcome must be audited'
+
+    $check=RestartTarget 'Restart check' $results.good
+    Assert-Equal $check.Status 'Restart unconfirmed' 'The old boot time must leave the restart unconfirmed'
+    $behavior.Boot=[datetime]::UtcNow.ToString('o')
+    $check=RestartTarget 'Restart check' $results.good
+    Assert-Equal $check.Status 'Restart verified' 'A new boot time must verify the restart'
+    Assert-Equal ($audit -contains 'good.example=Restart verified') $true 'The verification must be audited'
+    $check=RestartTarget 'Restart check' @{Id='offline';Name='offline.example';BootUtc=$boot.ToString('o');RequestedUtc=$asked.ToString('o')}
+    Assert-Equal $check.Status 'Restart unconfirmed' 'An unreachable device alone must not verify a restart'
+}
+
+& {
+    . (Definition 'RestartView')
+    . (Definition 'GetRestartTargets')
+    . (Definition 'RestartNeedsAcknowledgement')
+    . (Definition 'RestartPreviewLines')
+    Assert-Equal (RestartView @{Kind='Restart pending';Filter=''}) $true 'The pending restart report must offer a restart'
+    Assert-Equal (RestartView @{Kind='Computer list';Filter='InstalledPendingReboot'}) $true 'The pending restarts of one update must offer a restart'
+    Assert-Equal (RestartView @{Kind='Computer list';Filter='Failed'}) $false 'Other computer lists must not offer a restart'
+    $entries=@(
+        [pscustomobject]@{Id='a';Next='PC';Cells=@('a.example','500001')}
+        [pscustomobject]@{Id='a';Next='PC';Cells=@('a.example','500002')}
+        [pscustomobject]@{Id='b';Next='PC';Cells=@('b.example','500001')}
+    )
+    $targets=@(GetRestartTargets @{Kind='Restart pending'} $entries @(@{Id='a';Name='a.example'}))
+    Assert-Equal $targets.Count 1 'Only checked computers may be restarted'
+    Assert-Equal $targets[0].KB '500001, 500002' 'Every pending KB of the computer must be listed'
+    Assert-Equal @(GetRestartTargets @{Kind='Restart pending'} $entries @()).Count 0 'Without a checked computer nothing may be restarted'
+    $idle=[pscustomobject]@{Name='a';KB='500001';Status='Ready';Sessions=@();SessionsKnown=$true;SessionStatus='No signed-in users.'}
+    $used=[pscustomobject]@{Name='b';KB='';Status='Ready';Sessions=@('anna | Session 2 (RDP) | Active');SessionsKnown=$true;SessionStatus='Signed-in users found.'}
+    $unknown=[pscustomobject]@{Name='c';KB='';Status='Ready';Sessions=@();SessionsKnown=$false;SessionStatus='Unable to query sessions: denied'}
+    $blocked=[pscustomobject]@{Name='d';KB='';Status='Blocked';Message='No WinRM connection';Sessions=@();SessionsKnown=$false}
+    Assert-Equal (RestartNeedsAcknowledgement @($idle,$blocked)) $false 'Idle devices need the regular confirmation only'
+    Assert-Equal (RestartNeedsAcknowledgement @($idle,$used)) $true 'Signed-in users must be acknowledged'
+    Assert-Equal (RestartNeedsAcknowledgement @($unknown)) $true 'An unknown session state must be acknowledged'
+    $text=(RestartPreviewLines @($idle,$used,$unknown,$blocked)) -join "`n"
+    foreach ($part in 'KB 500001','anna | Session 2 (RDP) | Active','Unable to query sessions: denied','No WinRM connection') {
+        Assert-Equal $text.Contains($part) $true "The restart preview must show '$part'"
+    }
 }
 
 Write-Output 'WSUS-Manager regression checks passed.'

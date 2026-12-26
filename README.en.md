@@ -98,6 +98,17 @@ In the **Dashboard**, open an update, then a group's computer list (double-click
 
 For each PC the diagnostic shows its WSUS status for the selected update and last report, Windows Update warnings and errors from the last 48 hours, signed-in sessions, and whether Windows Update reports a pending restart. Events that reference the selected KB or update ID are marked separately. The local restart result is not attributed to a KB. Each run checks up to 25 selected PCs and shows up to 100 events per PC. It does not change approvals or sessions, or restart devices.
 
+### Restart selected PCs
+
+In the **Dashboard**, use **View deadlines** to open **Restart pending**, or double-click the **Restart pending** column of an update. Select the PCs and choose **Restart selected devices ...**. No PC is selected initially.
+
+Before each restart, the manager checks the device identity and sessions again. The preview lists the KBs and signed-in users of each PC, including disconnected sessions. If users are signed in or their status is unknown, you must acknowledge this explicitly. If someone signs in after the preview, that PC is not restarted. **Cancel** sends no command. PCs that are unreachable or could not be verified are left out.
+
+> [!WARNING]
+> After you confirm, Windows closes all applications on these PCs within about 30 seconds. Unsaved work is lost.
+
+**Restart requested** means that the PC accepted the command. Choose **Check restarts** after a few minutes. Only a boot time later than the request results in **Restart verified**. Until then, or after a lost connection, the state remains **Restart unconfirmed**. Open checks are kept until you close the manager. The request and outcome are recorded in the audit log. Each run is limited to 25 PCs, and your account needs administrator rights on them.
+
 ### Check reachability on demand
 
 Select the PCs and click **Check online**. Results appear in the computer list. Click a status dot to see the check time, the IP recorded in WSUS, the addresses returned by DNS, and the ping results.
