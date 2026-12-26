@@ -11,7 +11,7 @@
   und herausfinden, warum ein Client keinen neuen Bericht liefert.
 </p>
 
-<p align="center"><strong>Version 1.1.0</strong> · Windows · von <a href="https://github.com/chr1s5">chr1s5</a></p>
+<p align="center"><strong>Version 1.2.0</strong> · Windows · von <a href="https://github.com/chr1s5">chr1s5</a></p>
 
 <p align="center">
   <a href="#schnellstart">Schnellstart</a> ·

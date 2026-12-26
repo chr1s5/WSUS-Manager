@@ -1704,7 +1704,7 @@ $reportWorker = {
 }
 
 $highContrast=[Windows.Forms.SystemInformation]::HighContrast
-$appVersion='1.1.0'
+$appVersion='1.2.0'
 $appAuthor='chr1s5'
 $palette=@{
     Header=[Drawing.Color]::FromArgb(20,39,59)

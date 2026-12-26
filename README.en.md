@@ -11,7 +11,7 @@
   and find out why a client has stopped reporting.
 </p>
 
-<p align="center"><strong>Version 1.1.0</strong> · Windows · by <a href="https://github.com/chr1s5">chr1s5</a></p>
+<p align="center"><strong>Version 1.2.0</strong> · Windows · by <a href="https://github.com/chr1s5">chr1s5</a></p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
