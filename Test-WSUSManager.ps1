@@ -777,10 +777,11 @@ namespace WsusManager {
         [CmdletBinding()]
         param($Session,$ScriptBlock,$ArgumentList)
         if ($ArgumentList[2]) { $contacted.Add($Session) }
-        if ($Session -like 'dropped.*') { throw [Management.Automation.Remoting.PSRemotingTransportException]::new('Connection lost') }
-        if ($Session -like 'changed.*') { throw [Management.Automation.RemoteException]::new('Signed-in users changed after the preview') }
-        if ($Session -like 'timeout.*') { throw [TimeoutException]::new('The operation timed out') }
-        [pscustomobject]@{BootUtc=$behavior.Boot;CheckedUtc=$asked.ToString('o');Sessions=@();SessionsKnown=$true
+        if ($ArgumentList[2] -and $Session -like 'dropped.*') { throw [Management.Automation.Remoting.PSRemotingTransportException]::new('Connection lost') }
+        if ($ArgumentList[2] -and $Session -like 'changed.*') { throw [Management.Automation.RemoteException]::new('Signed-in users changed after the preview') }
+        if ($ArgumentList[2] -and $Session -like 'timeout.*') { throw [TimeoutException]::new('The operation timed out') }
+        $started=if ($Session -like 'rebooted.*') { $asked.AddMinutes(-1).ToString('o') } else { $behavior.Boot }
+        [pscustomobject]@{BootUtc=$started;CheckedUtc=$asked.ToString('o');Sessions=@();SessionsKnown=$true
             SessionStatus='No signed-in users.';RebootStatus='';Requested=[bool]$ArgumentList[2]}
     }
     function Log($action,$status,$details) {
@@ -801,14 +802,15 @@ namespace WsusManager {
     Assert-Equal $audit.Count 0 'A canceled preview must not look like a restart in the audit log'
 
     $results=@{}
-    foreach ($id in 'good','offline','mismatch','dropped','changed','noaudit','timeout') {
+    foreach ($id in 'good','offline','mismatch','dropped','changed','noaudit','timeout','rebooted') {
         $results[$id]=RestartTarget 'Restart devices' @{Id=$id;Name="$id.example";KB='500001';BootUtc=$boot.ToString('o')
-            CheckedUtc=$asked.ToString('o');Sessions=@();SessionsKnown=$true}
+            CheckedUtc=$asked.AddMinutes(-10).ToString('o');Sessions=@();SessionsKnown=$true}
     }
     Assert-Equal $results.good.Status 'Restart requested' 'A sent request must not be reported as a completed restart'
     Assert-Equal $results.dropped.Status 'Restart unconfirmed' 'A lost connection must leave the outcome unconfirmed'
     Assert-Equal $results.timeout.Status 'Restart unconfirmed' 'A timeout after sending must leave the outcome unconfirmed'
-    foreach ($id in 'offline','mismatch','changed','noaudit') { Assert-Equal $results[$id].Status 'Error' "No restart may be claimed for $id" }
+    Assert-Equal $results.dropped.RequestedUtc $asked.ToString('o') 'An unconfirmed request must be verified against the time it was sent, not the preview'
+    foreach ($id in 'offline','mismatch','changed','noaudit','rebooted') { Assert-Equal $results[$id].Status 'Error' "No restart may be claimed for $id" }
     Assert-Equal ($contacted -join ',') 'good.example,dropped.example,changed.example,timeout.example' 'Only audited and verified devices may be contacted for a restart'
     Assert-Equal ($audit -contains 'good.example=Started') $true 'The request must be audited before it is sent'
     Assert-Equal ($audit -contains 'good.example=Restart requested') $true 'The outcome must be audited'

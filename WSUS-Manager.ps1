@@ -773,6 +773,15 @@ namespace WsusManager {
             $session=New-PSSession -ComputerName $r.Name -Authentication Kerberos -ErrorAction Stop `
                 -SessionOption (New-PSSessionOption -OpenTimeout 10000 -OperationTimeout 30000)
             $arguments=@([string]$r.Id,${function:ReadUserSessions}.ToString(),$request,@($r.Sessions),(!$r.SessionsKnown))
+            if ($request) {
+                # Take the baseline right before sending. A restart while the preview was open must not verify this request.
+                $before=Invoke-Command -Session $session -ScriptBlock ${function:RestartEndpoint} -ArgumentList @($arguments[0],$arguments[1],$false) -ErrorAction Stop
+                if (!$before) { throw 'The endpoint returned no result.' }
+                if (RestartVerified @{BootUtc=$r.BootUtc;RequestedUtc=$r.CheckedUtc} $before.BootUtc) {
+                    throw 'The device restarted after the preview. Review the restart again.'
+                }
+                $result.BootUtc=$before.BootUtc; $result.RequestedUtc=$before.CheckedUtc
+            }
             $sent=$request
             $state=Invoke-Command -Session $session -ScriptBlock ${function:RestartEndpoint} -ArgumentList $arguments -ErrorAction Stop
             if (!$state -or ($request -and !$state.Requested)) { throw 'The endpoint returned no result.' }
@@ -793,9 +802,7 @@ namespace WsusManager {
             $refused=$_.Exception -is [Management.Automation.RemoteException]
             if ($mode -eq 'Restart preview') { $result.Status='Blocked' }
             elseif ($mode -eq 'Restart check') { $result.Status='Restart unconfirmed' }
-            elseif ($sent -and !$refused) {
-                $result.Status='Restart unconfirmed'; $result.RequestedUtc=$r.CheckedUtc
-            }
+            elseif ($sent -and !$refused) { $result.Status='Restart unconfirmed' }
         } finally { if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue } }
         if ($mode -ne 'Restart preview') {
             try { Log 'Restart' $result.Status @{Computer=$r.Name; ClientId=$r.Id; KB=$r.KB; Message=$result.Message; BootUtc=$result.BootUtc} }
