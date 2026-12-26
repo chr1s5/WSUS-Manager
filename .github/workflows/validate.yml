@@ -21,3 +21,8 @@ jobs:
             throw "Expected PowerShell 7"
           }
           .\Test-WSUSManager.ps1
+      - name: Start the console in Windows PowerShell 5.1
+        if: always()
+        shell: powershell
+        timeout-minutes: 40
+        run: .\Test-WSUSManagerStartup.ps1

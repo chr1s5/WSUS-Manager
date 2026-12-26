@@ -1,0 +1,127 @@
+#Requires -Version 5.1
+# Starts the real console in Windows PowerShell 5.1 and records what an operator would see.
+[CmdletBinding()]
+param(
+    [string]$Scenario='all',
+    [int]$Seconds=25
+)
+$ErrorActionPreference='Stop'
+$scriptPath=Join-Path $PSScriptRoot 'WSUS-Manager.ps1'
+$desktop=Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+
+$probe=@'
+param($Target,$Seconds,$Culture,$ArgsJson)
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+if ($Culture) {
+    [Threading.Thread]::CurrentThread.CurrentCulture=$Culture
+    [Threading.Thread]::CurrentThread.CurrentUICulture=$Culture
+}
+Add-Type @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class Probe {
+    delegate bool Callback(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint t, Callback c, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Callback c, IntPtr l);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern IntPtr PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    static string Cls(IntPtr h) { var s=new StringBuilder(256); GetClassName(h,s,256); return s.ToString(); }
+    static string Txt(IntPtr h) { var s=new StringBuilder(4096); GetWindowText(h,s,4096); return s.ToString(); }
+    public static string[] CloseMessageBoxes() {
+        var found=new List<string>();
+        EnumThreadWindows(GetCurrentThreadId(),(h,l)=>{
+            if (Cls(h)=="#32770") {
+                var text=Txt(h)+": ";
+                EnumChildWindows(h,(c,x)=>{ if (Cls(c)=="Static") text+=Txt(c); return true; },IntPtr.Zero);
+                found.Add(text);
+                PostMessage(h,0x10,IntPtr.Zero,IntPtr.Zero);
+            }
+            return true;
+        },IntPtr.Zero);
+        return found.ToArray();
+    }
+}
+"@
+[Windows.Forms.Application]::add_ThreadException({ param($s,$e) Write-Host "PROBE THREADEXCEPTION $($e.Exception.GetType().Name): $($e.Exception.Message) || $($e.Exception.ErrorRecord.InvocationInfo.PositionMessage) || $($e.Exception.ErrorRecord.ScriptStackTrace)" })
+$probeStart=[datetime]::UtcNow
+$probeSeen=@{}; $probeSteps=@{Tab=0;Last=[datetime]::UtcNow}
+$probeTimer=[Windows.Forms.Timer]::new(); $probeTimer.Interval=300
+function ProbeTexts($control) {
+    foreach ($c in $control.Controls) {
+        if ($c -is [Windows.Forms.StatusStrip]) { foreach ($i in $c.Items) { if ($i.Text) { "status: $($i.Text)" } } }
+        elseif ($c -is [Windows.Forms.Label] -and $c.Text -and $c.Visible) { "label: $($c.Text)" }
+        ProbeTexts $c
+    }
+}
+$probeTimer.Add_Tick({
+    try {
+        foreach ($m in [Probe]::CloseMessageBoxes()) { Write-Host "PROBE MESSAGEBOX $m" }
+        $forms=@([Windows.Forms.Application]::OpenForms)
+        $age=([datetime]::UtcNow-$probeStart).TotalSeconds
+        foreach ($f in $forms) {
+            foreach ($t in (ProbeTexts $f)) { if (!$probeSeen.ContainsKey($t)) { $probeSeen[$t]=1; Write-Host ("PROBE {0:N1}s {1}" -f $age,$t) } }
+            if ($f.GetType().Name -like '*ThreadException*') { Write-Host "PROBE EXCEPTIONDIALOG"; $f.Close() }
+        }
+        $main=$forms | Where-Object { $_.Text -like 'WSUS Manager v*' } | Select-Object -First 1
+        if ($main -and $age -gt $Seconds*0.6) {
+            $tabControl=$main.Controls | ForEach-Object { if ($_ -is [Windows.Forms.SplitContainer]) { $_.Panel2.Controls[0] } }
+            if ($probeSteps.Tab -lt $tabControl.TabPages.Count-1 -and $tabControl.Enabled) {
+                $probeSteps.Tab++; $tabControl.SelectedIndex=$probeSteps.Tab
+                Write-Host "PROBE TAB $($tabControl.SelectedTab.Text)"
+            }
+        }
+        if ($age -gt $Seconds) {
+            foreach ($f in $forms) { if (!$f.Modal -or $f.Text -notlike 'WSUS Manager v*') { $f.Close() } }
+            if ($main) { Write-Host "PROBE CLOSING"; $main.Close() }
+        }
+    } catch { Write-Host "PROBE INTERNAL $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)" }
+})
+$probeTimer.Start()
+$launchArgs=@{}
+if ($ArgsJson) { (ConvertFrom-Json $ArgsJson).PSObject.Properties | ForEach-Object { $launchArgs[$_.Name]=$_.Value } }
+$global:Error.Clear()
+try { & $Target @launchArgs } catch { Write-Host "PROBE STARTFAIL $($_.Exception.Message) || $($_.InvocationInfo.PositionMessage)" }
+foreach ($e in $global:Error) { Write-Host "PROBE ERRORRECORD $($e.Exception.Message) || $($e.InvocationInfo.PositionMessage)" }
+Write-Host 'PROBE END'
+'@
+$probePath=Join-Path $env:TEMP 'wsus-probe.ps1'
+[IO.File]::WriteAllText($probePath,$probe,[Text.UTF8Encoding]::new($true))
+function Run($name,$culture,$arguments) {
+    Write-Host "##### $name"
+    $json=if ($arguments) { (ConvertTo-Json $arguments -Compress).Replace('"','\"') } else { '' }
+    $argLine="-NoProfile -STA -ExecutionPolicy Bypass -File `"$probePath`" -Target `"$scriptPath`" -Seconds $Seconds"
+    if ($culture) { $argLine+=" -Culture $culture" }
+    if ($json) { $argLine+=" -ArgsJson `"$json`"" }
+    $out=Join-Path $env:TEMP 'probe-out.txt'; $err=Join-Path $env:TEMP 'probe-err.txt'
+    $p=Start-Process $desktop -ArgumentList $argLine -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow
+    if (!$p.WaitForExit(($Seconds+90)*1000)) { Write-Host 'TIMEOUT'; $p.Kill() }
+    Get-Content $out; Get-Content $err
+    Write-Host "exit=$($p.ExitCode)"
+}
+$cache=Join-Path $env:LOCALAPPDATA 'WSUS-Manager'
+Write-Host "Desktop policy: $(& $desktop -NoProfile -Command Get-ExecutionPolicy)"
+Run 'No module'
+Write-Host '##### Installing RSAT'
+& $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices-RSAT -IncludeAllSubFeature | Format-List Success,RestartNeeded,ExitCode'
+Run 'Module, no server'
+Run 'Module, unknown remote server' 'de-DE' @{Server='wsus.invalid';UseSsl=$true}
+Write-Host '##### Installing WSUS'
+& $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices -IncludeManagementTools | Format-List Success,RestartNeeded,ExitCode; New-Item C:\WSUS -ItemType Directory -Force | Out-Null; & "C:\Program Files\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS; Get-WsusServer | Format-List *'
+Remove-Item $cache -Recurse -Force -ErrorAction SilentlyContinue
+Run 'Real WSUS, first start' 'de-DE'
+Run 'Real WSUS, second start' 'de-DE'
+Run 'Real WSUS, explicit server' 'de-DE' @{Server=$env:COMPUTERNAME}
+Write-Host '##### Mark of the Web, RemoteSigned'
+$zone=Join-Path $env:TEMP 'zone'; New-Item $zone -ItemType Directory -Force | Out-Null
+Copy-Item $scriptPath $zone; $z=Join-Path $zone 'WSUS-Manager.ps1'
+Set-Content -LiteralPath $z -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+$ErrorActionPreference='Continue'
+& $desktop -NoProfile -ExecutionPolicy RemoteSigned -STA -File $z -EndpointScan 2>&1 | Out-String | Write-Host
+Write-Host '##### pwsh launcher'
+$job=Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy RemoteSigned -File `"$z`"" -PassThru -NoNewWindow
+if (!$job.WaitForExit(20000)) { Write-Host 'pwsh launcher still running (window open)'; taskkill /T /F /PID $job.Id | Out-Null }
+Get-ChildItem $cache -Recurse -File | ForEach-Object { "--- $($_.FullName)"; Get-Content -LiteralPath $_.FullName -TotalCount 12 }
