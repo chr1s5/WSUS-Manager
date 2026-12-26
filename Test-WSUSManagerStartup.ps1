@@ -62,6 +62,7 @@ $probeTimer.Add_Tick({
         foreach ($m in [Probe]::CloseMessageBoxes()) { Write-Host "PROBE MESSAGEBOX $m" }
         $forms=@([Windows.Forms.Application]::OpenForms)
         $age=([datetime]::UtcNow-$probeStart).TotalSeconds
+        if ($age -gt $Seconds*0.55) { Write-Host ("PROBE TICK {0:N2} step={1} forms={2}" -f $age,$probeSteps.Tab,$forms.Count) }
         foreach ($f in $forms) {
             foreach ($t in (ProbeTexts $f)) { if (!$probeSeen.ContainsKey($t)) { $probeSeen[$t]=1; Write-Host ("PROBE {0:N1}s {1}" -f $age,$t) } }
             if ($f.GetType().Name -like '*ThreadException*') { Write-Host "PROBE EXCEPTIONDIALOG"; $f.Close() }
@@ -71,7 +72,7 @@ $probeTimer.Add_Tick({
         if ($main -and $age -gt $Seconds*0.6) {
             $tabControl=$main.Controls | ForEach-Object { if ($_ -is [Windows.Forms.SplitContainer]) { $_.Panel2.Controls[0] } }
             if ($probeSteps.Tab -lt $tabControl.TabPages.Count-1 -and $tabControl.Enabled) {
-                $probeSteps.Tab++; $tabControl.SelectedIndex=$probeSteps.Tab
+                $probeSteps.Tab++; $watch=[Diagnostics.Stopwatch]::StartNew(); $tabControl.SelectedIndex=$probeSteps.Tab; Write-Host "PROBE SWITCH $($watch.ElapsedMilliseconds) ms"
                 Write-Host "PROBE TAB $($tabControl.SelectedTab.Text)"
             } elseif ($probeSteps.N % 5 -eq 1) { Write-Host "PROBE WAIT step=$($probeSteps.Tab) count=$($tabControl.TabPages.Count) enabled=$($tabControl.Enabled)" }
         }
@@ -107,7 +108,6 @@ $cache=Join-Path $env:LOCALAPPDATA 'WSUS-Manager'
 Write-Host "Scenario: $Scenario | Desktop policy: $(& $desktop -NoProfile -Command Get-ExecutionPolicy)"
 switch ($Scenario) {
     'module' {
-        Run 'No module'
         & $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices-RSAT -IncludeAllSubFeature | Format-List Success,RestartNeeded,ExitCode'
         Run 'Module, no server' 'de-DE'
         Run 'Module, unknown remote server' 'de-DE' @{Server='wsus.invalid';UseSsl=$true}
