@@ -2,8 +2,8 @@
 # Starts the real console in Windows PowerShell 5.1 and records what an operator would see.
 [CmdletBinding()]
 param(
-    [string]$Scenario='all',
-    [int]$Seconds=25
+    [ValidateSet('module','wsus','launch')][string]$Scenario='module',
+    [int]$Seconds=20
 )
 $ErrorActionPreference='Stop'
 $scriptPath=Join-Path $PSScriptRoot 'WSUS-Manager.ps1'
@@ -103,25 +103,39 @@ function Run($name,$culture,$arguments) {
     Write-Host "exit=$($p.ExitCode)"
 }
 $cache=Join-Path $env:LOCALAPPDATA 'WSUS-Manager'
-Write-Host "Desktop policy: $(& $desktop -NoProfile -Command Get-ExecutionPolicy)"
-Run 'No module'
-Write-Host '##### Installing RSAT'
-& $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices-RSAT -IncludeAllSubFeature | Format-List Success,RestartNeeded,ExitCode'
-Run 'Module, no server'
-Run 'Module, unknown remote server' 'de-DE' @{Server='wsus.invalid';UseSsl=$true}
-Write-Host '##### Installing WSUS'
-& $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices -IncludeManagementTools | Format-List Success,RestartNeeded,ExitCode; New-Item C:\WSUS -ItemType Directory -Force | Out-Null; & "C:\Program Files\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS; Get-WsusServer | Format-List *'
-Remove-Item $cache -Recurse -Force -ErrorAction SilentlyContinue
-Run 'Real WSUS, first start' 'de-DE'
-Run 'Real WSUS, second start' 'de-DE'
-Run 'Real WSUS, explicit server' 'de-DE' @{Server=$env:COMPUTERNAME}
-Write-Host '##### Mark of the Web, RemoteSigned'
-$zone=Join-Path $env:TEMP 'zone'; New-Item $zone -ItemType Directory -Force | Out-Null
-Copy-Item $scriptPath $zone; $z=Join-Path $zone 'WSUS-Manager.ps1'
-Set-Content -LiteralPath $z -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
-$ErrorActionPreference='Continue'
-& $desktop -NoProfile -ExecutionPolicy RemoteSigned -STA -File $z -EndpointScan 2>&1 | Out-String | Write-Host
-Write-Host '##### pwsh launcher'
-$job=Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy RemoteSigned -File `"$z`"" -PassThru -NoNewWindow
-if (!$job.WaitForExit(20000)) { Write-Host 'pwsh launcher still running (window open)'; taskkill /T /F /PID $job.Id | Out-Null }
-Get-ChildItem $cache -Recurse -File | ForEach-Object { "--- $($_.FullName)"; Get-Content -LiteralPath $_.FullName -TotalCount 12 }
+Write-Host "Scenario: $Scenario | Desktop policy: $(& $desktop -NoProfile -Command Get-ExecutionPolicy)"
+switch ($Scenario) {
+    'module' {
+        Run 'No module'
+        & $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices-RSAT -IncludeAllSubFeature | Format-List Success,RestartNeeded,ExitCode'
+        Run 'Module, no server' 'de-DE'
+        Run 'Module, unknown remote server' 'de-DE' @{Server='wsus.invalid';UseSsl=$true}
+    }
+    'wsus' {
+        & $desktop -NoProfile -Command 'Install-WindowsFeature UpdateServices -IncludeManagementTools | Format-List Success,RestartNeeded,ExitCode; New-Item C:\WSUS -ItemType Directory -Force | Out-Null; & "C:\Program Files\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS; Get-WsusServer | Format-List *'
+        Run 'Real WSUS, first start' 'de-DE'
+        Run 'Real WSUS, second start' 'de-DE'
+        Run 'Real WSUS, explicit server' 'de-DE' @{Server=$env:COMPUTERNAME}
+        Get-ChildItem $cache -Recurse -File | ForEach-Object { "--- $($_.FullName)"; Get-Content -LiteralPath $_.FullName -TotalCount 12 }
+    }
+    'launch' {
+        $zone=Join-Path $env:TEMP 'zone'; New-Item $zone -ItemType Directory -Force | Out-Null
+        Copy-Item $scriptPath $zone; $z=Join-Path $zone 'WSUS-Manager.ps1'
+        $ErrorActionPreference='Continue'
+        foreach ($marked in $false,$true) {
+            if ($marked) { Set-Content -LiteralPath $z -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3" }
+            foreach ($policy in 'Restricted','RemoteSigned') {
+                foreach ($shell in $desktop,'pwsh') {
+                    Write-Host "##### $shell | $policy | downloaded=$marked"
+                    # Clear the inherited process policy so that the machine policy decides, as on an operator PC.
+                    Remove-Item Env:PSExecutionPolicyPreference -ErrorAction SilentlyContinue
+                    & $desktop -NoProfile -ExecutionPolicy Bypass -Command "Set-ExecutionPolicy $policy -Scope LocalMachine -Force" 2>&1 | Out-String | Write-Host
+                    & $shell -NoProfile -File $z 2>&1 | Out-String | Write-Host
+                    Write-Host "exit=$LASTEXITCODE"
+                }
+            }
+        }
+        exit 0
+    }
+}
+exit 0
