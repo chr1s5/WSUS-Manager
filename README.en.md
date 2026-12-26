@@ -35,6 +35,14 @@ git clone https://github.com/chr1s5/WSUS-Manager.git
 Set-Location .\WSUS-Manager
 ```
 
+Windows marks downloaded files and, depending on the execution policy, blocks them as "not digitally signed". Review the script, then remove the mark after extracting it.
+
+```powershell
+Unblock-File .\WSUS-Manager.ps1
+```
+
+Do not copy the source from the browser into a new file. With version 1.1.0 this can stop the launch with `Unexpected attribute 'CmdletBinding'`. If you see that message, download the file again.
+
 Replace `wsus.example.org` with the DNS name of your WSUS server. Both examples connect over HTTPS on port `8531`.
 
 ### Start with Windows PowerShell 5.1
@@ -83,6 +91,23 @@ If the command returns no output, install **Windows Server Update Services Tools
 Dashboard detail views display up to 100 rows per page and reuse cached results as you browse. Canceling a query frees the view for another search. A WSUS call already in progress can take longer to finish in the background.
 
 ## Client diagnostics
+
+### Diagnose stalled deployments
+
+In the **Dashboard**, open an update, then a group's computer list (double-click **Restart pending** to filter by that state). Select the affected PCs and choose **Diagnose deployment ...**. Or open a PC, select one update, and choose the same action.
+
+For each PC the diagnostic shows its WSUS status for the selected update and last report, Windows Update warnings and errors from the last 48 hours, signed-in sessions, and whether Windows Update reports a pending restart. Events that reference the selected KB or update ID are marked separately. The local restart result is not attributed to a KB. Each run checks up to 25 selected PCs and shows up to 100 events per PC. It does not change approvals or sessions, or restart devices.
+
+### Restart selected PCs
+
+In the **Dashboard**, use **View deadlines** to open **Restart pending**, or double-click the **Restart pending** column of an update. Select the PCs and choose **Restart selected devices ...**. No PC is selected initially.
+
+Before each restart, the manager checks the device identity and sessions again. The preview lists the KBs and signed-in users of each PC, including disconnected sessions. If users are signed in or their status is unknown, you must acknowledge this explicitly. If someone signs in after the preview, that PC is not restarted. **Cancel** sends no command. PCs that are unreachable or could not be verified are left out.
+
+> [!WARNING]
+> After you confirm, Windows closes all applications on these PCs within about 30 seconds. Unsaved work is lost.
+
+**Restart requested** means that the PC accepted the command. Choose **Check restarts** after a few minutes. Only a boot time later than the request results in **Restart verified**. Until then, or after a lost connection, the state remains **Restart unconfirmed**. Open checks are kept until you close the manager. The request and outcome are recorded in the audit log. Each run is limited to 25 PCs, and your account needs administrator rights on them.
 
 ### Check reachability on demand
 

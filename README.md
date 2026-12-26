@@ -35,6 +35,14 @@ git clone https://github.com/chr1s5/WSUS-Manager.git
 Set-Location .\WSUS-Manager
 ```
 
+Windows markiert heruntergeladene Dateien und blockiert sie je nach Ausführungsrichtlinie mit „ist nicht digital signiert“. Prüfe das Skript und hebe die Markierung nach dem Entpacken auf.
+
+```powershell
+Unblock-File .\WSUS-Manager.ps1
+```
+
+Kopiere den Quelltext nicht aus dem Browser in eine neue Datei. Bei Version 1.1.0 kann der Start sonst mit `Unexpected attribute 'CmdletBinding'` abbrechen. Lade in diesem Fall die Datei erneut herunter.
+
 Ersetze `wsus.example.org` durch den DNS-Namen deines WSUS-Servers. Beide Beispiele verbinden sich per HTTPS auf Port `8531`.
 
 ### Mit Windows PowerShell 5.1 starten
@@ -83,6 +91,23 @@ Bleibt die Ausgabe leer, installiere die Komponente **Windows Server Update Serv
 Das Dashboard zeigt Detailergebnisse auf Seiten mit bis zu 100 Zeilen. Beim Blättern verwendet es die zwischengespeicherten Ergebnisse. Ein Abbruch gibt die Ansicht für die nächste Suche frei. Ein bereits laufender WSUS-Aufruf kann im Hintergrund noch auslaufen.
 
 ## Clientdiagnose
+
+### Hängende Updates untersuchen
+
+Öffne im **Dashboard** ein Update und dann die Computerliste einer Gruppe (für ausstehende Neustarts die Spalte **Restart pending** doppelklicken). Wähle die betroffenen PCs und klicke **Diagnose deployment ...**. Alternativ öffne einen PC, markiere ein Update und starte dieselbe Diagnose.
+
+Pro PC zeigt die Diagnose den WSUS-Status für das Update und die letzte Meldung, Windows-Update-Warnungen und -Fehler der letzten 48 Stunden, Sitzungen und den vom Windows Update Agent gemeldeten Neustartstatus. Ereignisse mit passender KB oder Update-ID werden getrennt ausgewiesen. Der lokale Neustartstatus wird keinem bestimmten KB zugeordnet. Es werden höchstens 25 ausgewählte PCs pro Durchlauf geprüft und bis zu 100 Ereignisse je PC angezeigt. Die Diagnose ändert keine Freigaben oder Sitzungen und startet keine Geräte neu.
+
+### Ausgewählte PCs neu starten
+
+Öffne im **Dashboard** über **View deadlines** die Ansicht **Restart pending** oder in einem Update die Spalte **Restart pending**. Markiere die gewünschten PCs und klicke **Restart selected devices ...**. Anfangs ist kein PC markiert.
+
+Vor jedem Neustart prüft der Manager Geräteidentität und Sitzungen neu. Die Vorschau nennt pro PC die KBs und die angemeldeten Benutzer, auch getrennte Sitzungen. Sind Benutzer angemeldet oder ist ihr Status unklar, musst du das ausdrücklich bestätigen. Meldet sich nach der Vorschau jemand an, wird dieser PC nicht neu gestartet. **Cancel** sendet keinen Befehl. Nicht erreichbare oder nicht eindeutig bestätigte PCs bleiben ausgenommen.
+
+> [!WARNING]
+> Nach der Bestätigung schließt Windows auf den PCs innerhalb von etwa 30 Sekunden alle Anwendungen. Nicht gespeicherte Arbeit geht verloren.
+
+**Restart requested** bedeutet, dass der PC den Befehl angenommen hat. Klicke nach einigen Minuten auf **Check restarts**. Erst eine Startzeit nach der Anforderung ergibt **Restart verified**. Bis dahin oder nach einer abgebrochenen Verbindung bleibt der Neustart **Restart unconfirmed**. Die offenen Prüfungen gelten, bis du den Manager schließt. Anforderung und Ergebnis stehen im Audit-Protokoll. Pro Durchlauf sind höchstens 25 PCs möglich, das Konto braucht dort Administratorrechte.
 
 ### Erreichbarkeit auf Abruf
 
