@@ -700,8 +700,10 @@ namespace WsusManager {
             $result.SessionStatus=if ($result.Sessions.Count) { 'Signed-in users found.' } else { 'No signed-in users.' }
         } catch { $result.SessionStatus="Unable to query sessions: $($_.Exception.GetBaseException().Message)" }
         try {
-            $systemInfo=New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop
-            $result.RebootStatus=if ($systemInfo.RebootRequired) { 'Windows Update reports a restart pending (not attributed to a KB).' }
+            # Windows can deny this COM class in a remoting session.
+            $pending=try { (New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop).RebootRequired }
+                catch { Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired' }
+            $result.RebootStatus=if ($pending) { 'Windows Update reports a restart pending (not attributed to a KB).' }
                 else { 'Windows Update does not report a restart pending.' }
         } catch { $result.RebootStatus="Unable to query restart state: $($_.Exception.GetBaseException().Message)" }
         [pscustomobject]$result
@@ -723,7 +725,9 @@ namespace WsusManager {
         } catch { $state.SessionStatus="Unable to query sessions: $($_.Exception.GetBaseException().Message)" }
         if (!$request) {
             try {
-                $pending=(New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
+                # Windows can deny this COM class in a remoting session.
+                $pending=try { (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired }
+                    catch { Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired' }
                 $state.RebootStatus=if ($pending) { 'Windows Update reports a restart pending (not attributed to a KB).' }
                     else { 'Windows Update does not report a restart pending.' }
             } catch { $state.RebootStatus="Unable to query restart state: $($_.Exception.GetBaseException().Message)" }

@@ -592,6 +592,10 @@ namespace WsusManager {
     $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @() $reader
     Assert-Equal ($out.EventStatus -like 'Unable to read events:*') $true 'Log access failure must not be presented as an empty log'
     Assert-Equal ($out.SessionStatus -like 'Unable to query sessions:*') $true 'Session access failure must not imply no users'
+    function New-Object { throw [UnauthorizedAccessException]::new('COM denied over remoting') }
+    function Test-Path($LiteralPath) { $LiteralPath -like '*Auto Update\RebootRequired' }
+    $out=ReadDeploymentDiagnostics $since 'fixture-client' $updateId @() $reader
+    Assert-Equal ($out.RebootStatus -like 'Windows Update reports a restart*') $true 'Diagnostics must read the restart state without COM access'
     $calls=$fixture.Calls; $rejected=$false
     try { ReadDeploymentDiagnostics $since 'wrong-client' $updateId @() $reader } catch { $rejected=$true }
     Assert-Equal $rejected $true 'The endpoint must verify the selected WSUS client identity'
@@ -716,6 +720,13 @@ namespace WsusManager {
     Assert-Equal ([datetimeoffset]::Parse($state.BootUtc).UtcDateTime -eq $boot) $true 'The preview must record the boot time before the restart'
     Assert-Equal ($state.RebootStatus -like '*not attributed*') $true 'A system-wide pending restart must not be attributed to a KB'
 
+    function New-Object($ComObject) { throw [UnauthorizedAccessException]::new('COM denied over remoting') }
+    function Test-Path($LiteralPath) { $LiteralPath -like '*Auto Update\RebootRequired' -and $fixture.Marker }
+    foreach ($marker in $true,$false) {
+        $fixture.Marker=$marker
+        $pattern=if ($marker) { 'Windows Update reports a restart*' } else { 'Windows Update does not report*' }
+        Assert-Equal ((RestartEndpoint 'client-a' $reader $false).RebootStatus -like $pattern) $true 'Without COM access the registry marker must decide'
+    }
     $text=Rejected { RestartEndpoint 'other-client' $reader $true @() $false }
     Assert-Equal ($text -like '*client ID*') $true 'A different endpoint must be rejected'
     $text=Rejected { RestartEndpoint 'client-a' $reader $true @() $false }
